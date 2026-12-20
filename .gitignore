@@ -1,4 +1,6 @@
 node_modules/
+.env
+data/
 *.log
 *.json.tmp
 .DS_Store

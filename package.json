@@ -1,11 +1,18 @@
 {
-  "name": "chess-review",
-  "version": "1.0.0",
-  "private": true,
-  "description": "Turn a chess PGN into a single-file offline interactive game-review HTML (Stockfish 19 analysis + embedded Stockfish 19 Lite for branch analysis).",
-  "type": "commonjs",
-  "dependencies": {
-    "chess.js": "1.0.0-beta.8",
-    "stockfish": "19.0.2"
-  }
+    "name":  "chess-review",
+    "version":  "1.1.0",
+    "private":  true,
+    "description":  "Turn a chess PGN into a single-file offline interactive game-review HTML or a self-hosted web review server (Stockfish 19 + embedded Stockfish 19 Lite for branch analysis).",
+    "type":  "commonjs",
+    "scripts":  {
+                    "start":  "node src/server.js",
+                    "test":  "node --test"
+                },
+    "engines":  {
+                    "node":  "\u003e=20"
+                },
+    "dependencies":  {
+                         "chess.js":  "^1.0.0-beta.8",
+                         "stockfish":  "^19.0.2"
+                     }
 }

@@ -1,0 +1,38 @@
+chess.example.com {
+	request_body {
+		max_size 512KB
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Strict-Transport-Security "max-age=31536000"
+		?Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' data:; connect-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'self'"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+
+	@blocked path /.env* /.git* /wp-* /xmlrpc.php *.php
+	respond @blocked 404
+
+	@sse path /api/jobs/*/stream
+	handle @sse {
+		reverse_proxy chess-review:3000 {
+			header_up X-Real-IP {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 2m
+				read_timeout 10m
+				write_timeout 10m
+			}
+		}
+	}
+
+	handle {
+		encode zstd gzip
+		reverse_proxy chess-review:3000 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}

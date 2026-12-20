@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>历史对局档案 · chess-review</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon-32x32.png" sizes="32x32" type="image/png">
+  <link rel="shortcut icon" href="/favicon.ico">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="container">
+    <header class="site-header">
+      <a class="brand" href="/">
+        <span class="brand-mark"><img src="/assets/pieces/wK.webp" alt=""></span>
+        <span class="brand-text">
+          <span>CHESS-REVIEW</span>
+          <strong>国际象棋复盘站</strong>
+        </span>
+      </a>
+      <nav class="main-nav" aria-label="主导航">
+        <a class="nav-link" href="/">在线上传复盘</a>
+        <a class="nav-link" href="/archive" aria-current="page">历史对局档案 <span class="nav-badge num" id="navArchiveCount">—</span></a>
+      </nav>
+    </header>
+
+    <main>
+      <div class="archive-top">
+        <div>
+          <h1>历史对局复盘档案</h1>
+          <p>免口令公开浏览；支持按目录分类与实时搜索，点击任意对局即可进入互动复盘。</p>
+        </div>
+        <search>
+          <form class="search-form" id="searchForm" action="/archive" method="GET">
+            <label for="searchInput" class="visually-hidden">搜索对局</label>
+            <input type="search" id="searchInput" name="q" placeholder="搜索棋手、日期、开局代码…" autocomplete="off" spellcheck="false">
+          </form>
+        </search>
+      </div>
+
+      <div class="tabs" id="categoryTabs" role="tablist" aria-label="对局分类"></div>
+
+      <div class="games-grid" id="gamesList" role="region" aria-live="polite">
+        <div class="empty-state">正在加载历史对局…</div>
+      </div>
+
+      <footer class="archive-footer">
+        <span>提示：复盘页内支持分支试走、Stockfish 19 Lite 实时评估及下载离线单文件 HTML。</span>
+        <button type="button" class="ghost-btn sm" id="adminToggleBtn">管理档案</button>
+      </footer>
+    </main>
+  </div>
+
+  <dialog class="modal-dlg" id="adminDlg">
+    <form method="dialog" id="adminDlgForm">
+      <h2>解锁档案管理</h2>
+      <label class="field-label" for="adminPassInput">管理口令</label>
+      <input type="password" id="adminPassInput" autocomplete="current-password" required placeholder="输入口令">
+      <div class="form-error" id="adminErr" role="alert" hidden></div>
+      <div class="dlg-actions">
+        <button type="button" class="ghost-btn sm" id="adminCancelBtn">取消</button>
+        <button type="submit" class="primary-btn" id="adminUnlockBtn" style="width:auto;min-height:38px;padding:0 16px;font-size:14px">解锁</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/archive.js"></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+services:
+  chess-review:
+    build: .
+    container_name: chess-review
+    restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs: ["/tmp:mode=1777,noexec,nosuid,nodev,size=64m"]
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop: [ALL]
+    env_file:
+      - .env
+    environment:
+      - DATA_DIR=/app/data
+      - WORKERS=${WORKERS:-2}
+      - SF_HASH_MB=${SF_HASH_MB:-64}
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data:/app/data

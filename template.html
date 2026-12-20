@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>实时胜率复盘 · Chess.com</title>
+<!--__FAVICON_LINKS__-->
 <style>
   :root{
     --bg:#231912; --panel:#33261a; --panel2:#2a1f16; --border:#4c3a28;
@@ -312,6 +313,10 @@
 
   @media (max-width:520px){
     .stats-row{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .mrow{grid-template-columns:32px minmax(0,1fr) 33px minmax(0,1fr) 33px;gap:3px;padding-inline:2px}
+    .mrow .tag{display:none}
+    .mrow .no,.mrow .wc{padding-right:0}
+    .mrow .mv{padding-inline:4px;gap:3px}
   }
 
   @media (max-width:1180px){
@@ -323,17 +328,35 @@
     .board-area{width:100%;max-width:680px;margin:0 auto}
     .board-wrap{flex:1;min-width:0}
   }
+  .web-nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding:10px 14px;border-radius:12px;background:rgba(42,31,22,.82);border:1px solid var(--border)}
+  .web-nav-links{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .web-nav a,.web-nav button{font:inherit;font-size:13px;color:var(--text);text-decoration:none;background:rgba(255,255,255,.04);border:1px solid var(--border);padding:6px 12px;border-radius:8px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:.15s;white-space:nowrap}
+  .web-nav a:hover,.web-nav button:hover{border-color:var(--accent);color:#fff;background:rgba(226,164,92,.12)}
+  .web-nav a.primary,.web-nav button.primary{background:rgba(226,164,92,.16);border-color:rgba(226,164,92,.55);color:#f7d7aa}
+  .temp-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding:10px 14px;border-radius:12px;background:rgba(245,197,66,.1);border:1px solid rgba(245,197,66,.35);color:#f7e29a;font-size:13px}
+  .temp-banner button{font:inherit;font-size:13px;font-weight:600;color:#231912;background:var(--accent);border:0;padding:7px 14px;border-radius:8px;cursor:pointer}
+  .temp-banner button:hover{filter:brightness(1.08)}
+  .archive-dlg{background:#2d2218;color:var(--text);border:1px solid var(--border);border-radius:16px;padding:20px;max-width:420px;width:calc(100% - 32px);box-shadow:0 20px 60px rgba(0,0,0,.6)}
+  .archive-dlg::backdrop{background:rgba(0,0,0,.65);backdrop-filter:blur(2px)}
+  .archive-dlg h3{margin:0 0 12px;font-size:17px}
+  .archive-dlg label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
+  .archive-dlg input,.archive-dlg select{width:100%;font:inherit;font-size:max(1rem,1em);color:var(--text);background:#201710;border:1px solid var(--border);border-radius:8px;padding:9px 11px;min-height:42px}
+  .archive-dlg .dlg-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+  .archive-dlg .dlg-actions button{font:inherit;font-size:13px;padding:8px 14px;border-radius:8px;cursor:pointer;border:1px solid var(--border);background:rgba(255,255,255,.05);color:var(--text)}
+  .archive-dlg .dlg-actions button.confirm{background:var(--accent);border-color:var(--accent);color:#231912;font-weight:700}
+  .archive-dlg .dlg-err{color:var(--red);font-size:12.5px;margin-top:8px;min-height:18px}
 </style>
 </head>
 <body>
 <div class="app">
+<!--__WEB_NAV__-->
   <header class="top">
     <div class="title-block">
       <div class="eyebrow">CHESS.COM · 实时胜率复盘</div>
       <h1><span class="wdot"></span><span id="hWhite"></span> <span class="vs">vs</span> <span id="hBlack"></span> <span class="res" id="hRes"></span></h1>
       <div class="meta" id="hMeta"></div>
     </div>
-    <a class="ghost-btn" id="origLink" href="#" target="_blank" rel="noopener">在 Chess.com 查看原局 ↗</a>
+    <a class="ghost-btn" id="origLink" target="_blank" rel="noopener" style="display:none">在 Chess.com 查看原局 ↗</a>
   </header>
 
   <main class="layout">
@@ -440,8 +463,7 @@
   </footer>
 </div>
 
-<script>/*__SF_LITE__*/</script>
-<script>/*__CHESSLIB__*/</script>
+<!--__VENDOR_SCRIPTS__-->
 <script>
 const DATA = __DATA_JSON__;
 const PIECES = __PIECES_JSON__;
@@ -453,6 +475,16 @@ const SOUNDS = __SOUNDS_JSON__;
   const N = moves.length;
   const meta = DATA.meta || {};
   const FILES = 'abcdefgh';
+  const startFields = DATA.startFen.split(' ');
+  const startsBlack = startFields[1] === 'b' ? 1 : 0;
+  const rounds = N ? Math.ceil((N + startsBlack) / 2) : 0;
+
+  function moveNumber(ply){ return Number(startFields[5]) + Math.floor((ply + startsBlack) / 2); }
+
+  function escHtml(s){
+    return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  }
 
   /* ---------------- derived data ---------------- */
   function winPct(p){
@@ -479,8 +511,7 @@ const SOUNDS = __SOUNDS_JSON__;
     return `${mins}+${m[2] || 0}`;
   }
   function terminationInfo(){
-    const t = meta.Termination || '';
-    const rounds = Math.ceil(N / 2);
+    const t = String(meta.Termination || '');
     const wonBy = t.match(/^(.+?) won by ([A-Za-z0-9]+)/i);
     const reasonMap = { checkmate:'将杀', resignation:'认输', time:'超时', timeout:'超时', abandonment:'弃局', stalemate:'逼和', agreement:'协议和棋', repetition:'重复局面和棋', insufficient:'子力不足和棋', '50move':'五十回合规则和棋', draw:'和棋' };
     let long = '', short = '';
@@ -524,9 +555,18 @@ const SOUNDS = __SOUNDS_JSON__;
     const tiLong = terminationInfo().long;
     if (tiLong) parts.push(tiLong);
     parts.push(`引擎 ${DATA.engine.name || 'Stockfish 19'} · 深度 ${DATA.engine.depth}`);
-    document.getElementById('hMeta').innerHTML = parts.map(esc).join('<span class="sep">•</span>');
+    document.getElementById('hMeta').innerHTML = parts.map(escHtml).join('<span class="sep">•</span>');
     const link = document.getElementById('origLink');
-    if (meta.Link) link.href = meta.Link; else link.style.display = 'none';
+    const rawLink = String(meta.Link || '').trim();
+    if (/^https:\/\/[^/\\?#\s]/i.test(rawLink) && !/[\s\\\x00-\x1f\x7f]/.test(rawLink)){
+      try {
+        const url = new URL(rawLink);
+        if (url.protocol === 'https:' && url.hostname){
+          link.href = url.href;
+          link.style.display = '';
+        }
+      } catch {}
+    }
   }
   function moveNoStr(m){ return m.color === 'w' ? (m.moveNo + '.') : (m.moveNo + '...'); }
   function fullMoveStr(m){ return moveNoStr(m) + ' ' + m.san; }
@@ -644,7 +684,7 @@ const SOUNDS = __SOUNDS_JSON__;
       const imgs = sorted.map(pc => `<img src="${PIECES[isWhite ? pc : pc.toUpperCase()]}" alt="">`).join('');
       const advTxt = (isWhite ? adv : -adv) > 0 ? `+${isWhite ? adv : -adv}` : '';
       return `<div class="p-avatar ${isWhite ? 'light' : 'dark'}">${isWhite ? '白' : '黑'}</div>
-        <div class="p-name">${name}${elo ? ` <span class="rating num">${elo}</span>` : ''} <span class="turn-dot" title="轮到行棋"></span></div>
+        <div class="p-name">${escHtml(name)}${elo ? ` <span class="rating num">${escHtml(elo)}</span>` : ''} <span class="turn-dot" title="轮到行棋"></span></div>
         <div class="p-cap">${imgs}${advTxt ? `<span class="p-adv num">${advTxt}</span>` : ''}</div>`;
     };
     const topSide = flipped ? 'w' : 'b';
@@ -717,7 +757,7 @@ const SOUNDS = __SOUNDS_JSON__;
       if (k >= fromIdx){
         if (c === 'w') out += `<span class="bl-mvn">${no}.</span> `;
         else if (k === fromIdx) out += `<span class="bl-mvn">${no}...</span> `;
-        out += `<span class="bl-mv" data-pvidx="${k}">${pv[k]}</span> `;
+        out += `<span class="bl-mv" data-pvidx="${k}">${escHtml(pv[k])}</span> `;
       }
       if (c === 'b') no++;
     }
@@ -741,16 +781,16 @@ const SOUNDS = __SOUNDS_JSON__;
 
     // best line (for position cur)
     const pv = p.pv || [];
-    const sideToMove = { moveNo: cur % 2 === 0 ? cur / 2 + 1 : (cur + 1) / 2, color: positions[cur].turn };
+    const sideToMove = { moveNo: moveNumber(cur), color: p.turn };
     let bl;
     if (cur >= N){
-      bl = `<span class="muted">终局局面</span> · 由 <span class="bl-mv">${moves[cur - 1].san}</span> 之后形成`;
+      bl = `<span class="muted">终局局面</span> · 由 <span class="bl-mv">${escHtml(moves[cur - 1].san)}</span> 之后形成`;
       if (pv.length) bl += `<br><span class="muted">若继续：</span>` + pvHtml(sideToMove, pv.slice(0, 6), 0);
     } else if (pv.length){
-      bl = `<span class="muted">首选</span> <span class="bl-mv" data-pvidx="0">${pv[0]}</span>` +
+      bl = `<span class="muted">首选</span> <span class="bl-mv" data-pvidx="0">${escHtml(pv[0])}</span>` +
            (pv.length > 1 ? `<span class="muted">　后续</span> ` + pvHtml(sideToMove, pv.slice(0, 7), 1) : '');
     } else {
-      bl = `<span class="muted">首选</span> <span class="bl-mv">${p.bestmoveSan}</span>`;
+      bl = `<span class="muted">首选</span> <span class="bl-mv">${escHtml(p.bestmoveSan)}</span>`;
     }
     bestLineEl.innerHTML = bl;
     wirePvClicks(pv, cur);
@@ -764,8 +804,8 @@ const SOUNDS = __SOUNDS_JSON__;
       s = `<span class="main">初始局面</span><span class="hint">白方胜率 ${fmtPct(ww)} · 点击 ▶ 或按空格自动播放</span>`;
     } else {
       const m = moves[cur - 1], inf = info[cur];
-      const better = (!inf.isBest && inf.cls !== 'ok' && inf.cls !== 'best') ? `<span class="hint">引擎首选 <b style="color:var(--text)">${inf.bestSan}</b></span>` : '';
-      s = `<span class="main">第 ${m.moveNo} 回合 · ${m.color === 'w' ? '白方' : '黑方'} ${m.san}</span>
+      const better = (!inf.isBest && inf.cls !== 'ok' && inf.cls !== 'best') ? `<span class="hint">引擎首选 <b style="color:var(--text)">${escHtml(inf.bestSan)}</b></span>` : '';
+      s = `<span class="main">第 ${moveNumber(cur - 1)} 回合 · ${m.color === 'w' ? '白方' : '黑方'} ${escHtml(m.san)}</span>
            <span class="badge ${inf.cls}">${inf.badge ? inf.badge + ' ' : ''}${inf.label}</span>
            <span class="delta ${inf.loss >= 5 ? 'down' : (inf.loss <= 0 ? 'up' : '')}">行棋方胜率 ${inf.wpBefore.toFixed(1)}% → ${inf.wpAfter.toFixed(1)}%${inf.loss >= 5 ? '（-' + inf.loss.toFixed(1) + '%）' : ''}</span>
            ${better}
@@ -783,7 +823,6 @@ const SOUNDS = __SOUNDS_JSON__;
   function markerColor(cls){
     return cls === 'blunder' ? '#ff6161' : cls === 'mistake' ? '#ff9f43' : cls === 'inaccuracy' ? '#f5c542' : '#3ddc97';
   }
-  function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
 
   function drawChart(){
     const plotW = PR - PL, plotH = PB - PT;
@@ -905,7 +944,7 @@ const SOUNDS = __SOUNDS_JSON__;
       h += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="7.6" fill="none" stroke="rgba(255,255,255,.85)" stroke-width="2.4"/>`;
       h += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6" fill="none" stroke="${accent}" stroke-width="2"/>`;
       h += `<rect x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" width="${w.toFixed(1)}" height="${hgt}" rx="7" fill="#1b140e" stroke="${accent}" stroke-width="1.3"/>`;
-      h += `<text x="${(lx + w / 2).toFixed(1)}" y="${(ly + 16).toFixed(1)}" text-anchor="middle" font-size="12.5" font-weight="700" fill="#f2f6fc" font-family="Segoe UI, Microsoft YaHei, sans-serif">${esc(text)}</text>`;
+      h += `<text x="${(lx + w / 2).toFixed(1)}" y="${(ly + 16).toFixed(1)}" text-anchor="middle" font-size="12.5" font-weight="700" fill="#f2f6fc" font-family="Segoe UI, Microsoft YaHei, sans-serif">${escHtml(text)}</text>`;
     });
 
     // current ply indicator (dual stroke: reads on both white and dark backgrounds)
@@ -940,11 +979,11 @@ const SOUNDS = __SOUNDS_JSON__;
               <div class="tt-pv">引擎首选：${p.bestmoveSan}</div>`;
     } else {
       const inf = info[ply];
-      html = `<div class="tt-move">第 ${m.moveNo} 回合 · ${m.color === 'w' ? '白方' : '黑方'} ${esc(m.san)}</div>
+      html = `<div class="tt-move">第 ${moveNumber(ply - 1)} 回合 · ${m.color === 'w' ? '白方' : '黑方'} ${escHtml(m.san)}</div>
               <div class="tt-row"><span>白方胜率</span><b>${fmtPct(W[ply])}</b></div>
               <div class="tt-row"><span>局面评分</span><b>${scoreText(p)}</b></div>
               <div class="tt-row"><span>着法评价</span><span class="badge ${inf.cls}" style="padding:0 7px;font-size:11.5px">${inf.badge ? inf.badge + ' ' : ''}${inf.label}${inf.loss >= 3 ? ' -' + inf.loss.toFixed(1) + '%' : ''}</span></div>
-              ${inf.loss >= 3 && !inf.isBest ? `<div class="tt-pv">引擎首选：<b style="color:#f2e6d2">${esc(inf.bestSan)}</b></div>` : ''}`;
+              ${inf.loss >= 3 && !inf.isBest ? `<div class="tt-pv">引擎首选：<b style="color:#f2e6d2">${escHtml(inf.bestSan)}</b></div>` : ''}`;
     }
     tipEl.innerHTML = html;
     tipEl.style.opacity = '1';
@@ -997,25 +1036,26 @@ const SOUNDS = __SOUNDS_JSON__;
   let moveBtns = [];
   function buildMoveList(){
     let html = '';
-    for (let no = 1; no <= Math.ceil(N / 2); no++){
-      const iw = 2 * no - 1, ib = 2 * no;
+    for (let row = 0; row < rounds; row++){
+      const iw = 2 * row + 1 - startsBlack, ib = iw + 1;
+      const no = Number(startFields[5]) + row;
       const mw = moves[iw - 1], mb = moves[ib - 1];
       const fw = info[iw], fb = ib <= N ? info[ib] : null;
       const btn = (i, m, inf) => {
         if (!m) return `<span></span>`;
         const showMini = inf.badge && inf.cls !== 'ok';
         return `<button class="mv" data-ply="${i}" title="${inf.label}">
-          <span class="san">${esc(m.san)}</span>
+          <span class="san">${escHtml(m.san)}</span>
           ${showMini ? `<span class="mini ${inf.cls}">${inf.badge}</span>` : ''}
         </button>`;
       };
-      const wc = (i) => i <= N ? `<span class="wc num" title="${i % 2 ? '白方' : '黑方'}走完后的白方胜率">${W[i].toFixed(0)}%</span>` : `<span class="wc num"></span>`;
+      const wc = (i, side) => i > 0 && i <= N ? `<span class="wc num" title="${side}走完后的白方胜率">${W[i].toFixed(0)}%</span>` : `<span class="wc num"></span>`;
       html += `<div class="mrow" data-row="${no}">
         <span class="no num">${no}.</span>
         ${btn(iw, mw, fw)}
-        ${wc(iw)}
+        ${wc(iw, '白方')}
         ${btn(ib, mb, fb)}
-        ${wc(ib)}
+        ${wc(ib, '黑方')}
         <span class="tag">${scoreText(positions[Math.min(ib, N)])}</span>
       </div>`;
     }
@@ -1051,12 +1091,12 @@ const SOUNDS = __SOUNDS_JSON__;
       const barW = Math.min(100, inf.loss);
       return `<button class="turn-card" data-ply="${i}">
         <div class="tc-top">
-          <span class="tc-mv">#${k + 1} · ${fullMoveStr(m)}</span>
+          <span class="tc-mv">#${k + 1} · ${escHtml(fullMoveStr(m))}</span>
           <span class="badge ${inf.cls}">${inf.badge} ${inf.label}</span>
         </div>
         <div class="tc-info">${sideTxt}胜率 <b>${inf.wpBefore.toFixed(1)}%</b> → <b>${inf.wpAfter.toFixed(1)}%</b>，损失 <b style="color:${markerColor(inf.cls)}">-${inf.loss.toFixed(1)}%</b></div>
         <div class="tc-bar"><i style="width:${Math.max(4, barW)}%"></i></div>
-        <div class="tc-info">引擎首选：<b>${esc(inf.bestSan)}</b>${pvTxt ? `　后续：${esc(pvTxt)}` : ''}</div>
+        <div class="tc-info">引擎首选：<b>${escHtml(inf.bestSan)}</b>${pvTxt ? `　后续：${escHtml(pvTxt)}` : ''}</div>
       </button>`;
     }).join('');
     turnalistEl.querySelectorAll('.turn-card').forEach(c => c.addEventListener('click', () => {
@@ -1065,7 +1105,7 @@ const SOUNDS = __SOUNDS_JSON__;
   }
 
   function buildStats(){
-    const st = (k, v, s, full) => `<div class="stat"${full ? ` title="${full.replace(/"/g, '&quot;')}"` : ''}><div class="k">${k}</div><div class="v num">${v}</div><div class="s">${s}</div></div>`;
+    const st = (k, v, s, full) => `<div class="stat"${full ? ` title="${escHtml(full)}"` : ''}><div class="k">${escHtml(k)}</div><div class="v num">${escHtml(v)}</div><div class="s">${escHtml(s)}</div></div>`;
     let html = '';
     html += st('白方估算准确率', accW.toFixed(1) + '%', `${meta.White || '白方'}${meta.WhiteElo ? ' · ' + meta.WhiteElo : ''}`, `${meta.White || '白方'} · ${meta.WhiteElo || '-'}`);
     html += st('黑方估算准确率', accB.toFixed(1) + '%', `${meta.Black || '黑方'}`, `${meta.Black || '黑方'} · ${meta.BlackElo || '-'}`);
@@ -1086,7 +1126,7 @@ const SOUNDS = __SOUNDS_JSON__;
     mlistEl.querySelectorAll('.mrow.active').forEach(r => r.classList.remove('active'));
     moveBtns.forEach(b => b.classList.toggle('active', +b.dataset.ply === cur));
     if (cur >= 1){
-      const rowNo = moves[cur - 1].moveNo;
+      const rowNo = moveNumber(cur - 1);
       const row = mlistEl.querySelector(`.mrow[data-row="${rowNo}"]`);
       if (row){
         row.classList.add('active');
@@ -1112,7 +1152,7 @@ const SOUNDS = __SOUNDS_JSON__;
   }
   function seek(ply){
     ply = Math.max(0, Math.min(N, ply));
-    if (activeBranch){ activeBranch = null; selSq = null; } // 从主线导航（按钮/列表/曲线）时自动退出分支
+    if (activeBranch){ activeBranch = null; selSq = null; liteCancelForExit(); }
     if (ply === cur){ render(); return; }
     const delta = ply - cur;
     cur = ply;
@@ -1121,12 +1161,14 @@ const SOUNDS = __SOUNDS_JSON__;
     if (delta === 1){
       audioCtx(); preloadSounds(); // 在用户手势内创建/恢复 AudioContext
       animateMove(cur, 1);
-      setTimeout(() => playSoundForPly(cur), Math.round(ANIM_MS * 0.82));
-      if (moves[cur - 1] && moves[cur - 1].mate) setTimeout(() => celebrateMate(moves[cur - 1]), Math.round(ANIM_MS * 0.82));
+      const move = moves[ply - 1];
+      setTimeout(() => playSoundForMove(move), Math.round(ANIM_MS * 0.82));
+      if (move.mate) setTimeout(() => { if (cur === ply && !activeBranch) celebrateMate(move); }, Math.round(ANIM_MS * 0.82));
     } else if (delta === -1){
       audioCtx(); preloadSounds();
       animateMove(cur + 1, -1);
-      setTimeout(() => playSoundForPly(cur + 1), Math.round(ANIM_MS * 0.82)); // 回退也出声（被撤回的那一步）
+      const move = moves[ply];
+      setTimeout(() => playSoundForMove(move), Math.round(ANIM_MS * 0.82));
     }
   }
 
@@ -1231,7 +1273,7 @@ const SOUNDS = __SOUNDS_JSON__;
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return null;
       if (!actx) actx = new AC();
-      if (actx.state === 'suspended') actx.resume();
+      if (actx.state === 'suspended') actx.resume().catch(() => {});
       return actx;
     } catch(e){ return null; }
   }
@@ -1242,14 +1284,26 @@ const SOUNDS = __SOUNDS_JSON__;
     if (!src) return Promise.resolve(null);
     audioPending[name] = new Promise((resolve) => {
       try {
-        const b64 = src.split(',')[1] || '';
-        const bin = atob(b64);
-        const u8 = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
         const ok = (b) => { if (b){ audioBufs[name] = b; resolve(b); } else resolve(null); };
-        const p = ctx.decodeAudioData(u8.buffer, ok, () => resolve(null));
-        if (p && p.then) p.then(ok, () => resolve(null));
+        const decodeBuf = (buf) => {
+          const p = ctx.decodeAudioData(buf, ok, () => resolve(null));
+          if (p && p.then) p.then(ok, () => resolve(null));
+        };
+        if (src.startsWith('data:')) {
+          const b64 = src.split(',')[1] || '';
+          const bin = atob(b64);
+          const u8 = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+          decodeBuf(u8.buffer);
+        } else {
+          fetch(src).then((r) => r.ok ? r.arrayBuffer() : null).then((buf) => {
+            if (buf) decodeBuf(buf); else resolve(null);
+          }).catch(() => resolve(null));
+        }
       } catch(e){ resolve(null); }
+    }).then((buffer) => {
+      delete audioPending[name];
+      return buffer;
     });
     return audioPending[name];
   }
@@ -1286,8 +1340,6 @@ const SOUNDS = __SOUNDS_JSON__;
     playSfx(s[0]);
     if (s[1]) setTimeout(() => playSfx(s[1]), s[2] || 45);
   }
-  function soundForPly(i){ return soundForMove(moves[i - 1]); }
-  function playSoundForPly(i){ playSoundForMove(moves[i - 1]); }
   function updateSoundBtn(){
     const b = $('soundBtn'); if (!b) return;
     b.classList.toggle('off', !soundOn);
@@ -1304,7 +1356,7 @@ const SOUNDS = __SOUNDS_JSON__;
   const branchBar = $('branchBar'), branchInfoEl = $('branchInfo'), branchSeqEl = $('branchSeq');
   const branchPanel = $('branchPanel'), branchChipsEl = $('branchChips');
 
-  function fenKey(fen){ return fen.split(' ').slice(0, 3).join(' '); } // 棋子/行棋方/易位权（忽略 ep 和步数）
+  function fenKey(fen){ return fen.split(' ').slice(0, 4).join(' '); }
   const transIndex = new Map();
   for (let i = 0; i <= N; i++){ const k = fenKey(positions[i].fen); if (!transIndex.has(k)) transIndex.set(k, i); }
 
@@ -1318,9 +1370,9 @@ const SOUNDS = __SOUNDS_JSON__;
     let out = '';
     for (let k = 0; k < Math.min(upto, br.moves.length); k++){
       const m = br.moves[k];
-      const n = Math.floor((br.basePly + k) / 2) + 1;
+      const n = moveNumber(br.basePly + k);
       const curCls = (activeBranch === br && k + 1 === bcur) ? ' cur' : '';
-      out += `<span class="bstep${curCls}" data-bstep="${k + 1}" title="跳到这一步">${m.color === 'w' ? `${n}.${esc(m.san)}` : esc(m.san)}</span> `;
+      out += `<span class="bstep${curCls}" data-bstep="${k + 1}" title="跳到这一步">${m.color === 'w' ? `${n}.${escHtml(m.san)}` : escHtml(m.san)}</span> `;
     }
     return out;
   }
@@ -1346,7 +1398,6 @@ const SOUNDS = __SOUNDS_JSON__;
   function renderBranchHero(){
     const fen = branchFen();
     const turn = branchTurn();
-    const idx = transIndex.get(fenKey(fen));
     const totPly = activeBranch.basePly + bcur;
     // 终局判断先做：将杀 / 逼和 / 和棋时不能（也不该）去请求 lite —— 引擎对终局只会回 bestmove (none)，没有 info score
     let overTxt = '';
@@ -1355,8 +1406,8 @@ const SOUNDS = __SOUNDS_JSON__;
       if (gg.isCheckmate()) overTxt = gg.turn() === 'w' ? '将杀 · 黑方胜' : '将杀 · 白方胜';
       else if (gg.isStalemate()) overTxt = '逼和（无子可走）';
       else if (gg.isInsufficientMaterial()) overTxt = '子力不足和棋';
-      else if (typeof gg.isDraw === 'function' && gg.isDraw()) overTxt = '和棋';
     } catch(e){}
+    const idx = overTxt ? undefined : transIndex.get(fenKey(fen));
     if (idx !== undefined){
       const p = positions[idx], ww = W[idx];
       winWhiteEl.textContent = ww.toFixed(1);
@@ -1369,12 +1420,12 @@ const SOUNDS = __SOUNDS_JSON__;
       evalWhiteEl.style.top = flipped ? '0' : 'auto';
       evalWhiteEl.style.bottom = flipped ? 'auto' : '0';
       const pv = p.pv || [];
-      const sideToMove = { moveNo: Math.floor(totPly / 2) + 1, color: turn };
+      const sideToMove = { moveNo: moveNumber(totPly), color: turn };
       let bl = '';
-      if (pv.length) bl = `<span class="muted">首选</span> <span class="bl-mv" data-pvidx="0">${esc(pv[0])}</span>` + (pv.length > 1 ? `<span class="muted">　后续</span> ` + pvHtml(sideToMove, pv.slice(0, 7), 1) : '');
-      else bl = `<span class="muted">首选</span> <span class="bl-mv">${esc(p.bestmoveSan)}</span>`;
+      if (pv.length) bl = `<span class="muted">首选</span> <span class="bl-mv" data-pvidx="0">${escHtml(pv[0])}</span>` + (pv.length > 1 ? `<span class="muted">　后续</span> ` + pvHtml(sideToMove, pv.slice(0, 7), 1) : '');
+      else bl = `<span class="muted">首选</span> <span class="bl-mv">${escHtml(p.bestmoveSan)}</span>`;
       bestLineEl.innerHTML = bl;
-      wirePvClicks(pv, idx);
+      wireBranchPvClicks(pv);
     } else if (overTxt){
       // 变着已到终局：直接给出确定结果（将杀 100%/0%，逼和/和棋 50%/50%），不请求引擎
       let res;
@@ -1391,7 +1442,7 @@ const SOUNDS = __SOUNDS_JSON__;
       evalWhiteEl.style.height = Math.max(0.5, ww).toFixed(2) + '%';
       evalWhiteEl.style.top = flipped ? '0' : 'auto';
       evalWhiteEl.style.bottom = flipped ? 'auto' : '0';
-      bestLineEl.innerHTML = `<span class="muted">变着已到终局：${esc(overTxt)}（第 ${bcur}/${activeBranch.moves.length} 步）</span>`;
+      bestLineEl.innerHTML = `<span class="muted">变着已到终局：${escHtml(overTxt)}（第 ${bcur}/${activeBranch.moves.length} 步）</span>`;
     } else {
       // 变着局面：用页面内置的 Stockfish 19 Lite 实时评估（首次进入分支才启动 worker）
       const res = lite.cache.get(fen) || null;
@@ -1415,24 +1466,39 @@ const SOUNDS = __SOUNDS_JSON__;
         evalWhiteEl.style.top = flipped ? '0' : 'auto';
         evalWhiteEl.style.bottom = flipped ? 'auto' : '0';
         const pv = show.pvSan || [];
-        const sideToMove = { moveNo: Math.floor(totPly / 2) + 1, color: turn };
+        const sideToMove = { moveNo: moveNumber(totPly), color: turn };
         let bl;
-        if (pv.length) bl = `<span class="muted">首选</span> <span class="bl-mv" data-pvidx="0">${esc(pv[0])}</span>` + (pv.length > 1 ? `<span class="muted">　后续</span> ` + pvHtml(sideToMove, pv.slice(0, 7), 1) : '');
+        if (pv.length) bl = `<span class="muted">首选</span> <span class="bl-mv" data-pvidx="0">${escHtml(pv[0])}</span>` + (pv.length > 1 ? `<span class="muted">　后续</span> ` + pvHtml(sideToMove, pv.slice(0, 7), 1) : '');
         else bl = `<span class="muted">计算中…</span>`;
         bestLineEl.innerHTML = bl;
-        wireLitePvClicks(pv);
+        wireBranchPvClicks(pv);
       } else {
         winWhiteEl.textContent = '–';
         winBlackEl.textContent = '–';
         evalChipEl.textContent = '变着';
         evalChipEl.className = 'chip num';
-        engineDepthEl.textContent = (lite.state === 'unavailable' || lite.state === 'error')
-          ? '· 变着局面（内置引擎不可用）'
-          : (lite.state === 'loading' ? '· 变着 · 内置引擎启动中…' : '· 变着局面 · 内置引擎启动中…');
+        engineDepthEl.textContent = '';
         evalWhiteEl.style.height = '50%';
         evalWhiteEl.style.top = flipped ? '0' : 'auto';
         evalWhiteEl.style.bottom = flipped ? 'auto' : '0';
-        bestLineEl.innerHTML = `<span class="muted">变着试走中：正在用内置 Stockfish 19 Lite 评估这个局面…（也可继续在棋盘上点棋子→点落点试演）</span>`;
+        const scoreless = lite.cache.has(fen);
+        const status = scoreless ? 'Stockfish 未返回评分' :
+          lite.state === 'error' ? lite.error :
+          lite.state === 'unavailable' ? '内置引擎不可用' :
+          lite.state === 'loading' ? 'Stockfish 19 Lite 启动中…' : 'Stockfish 19 Lite 评估中…';
+        bestLineEl.textContent = status;
+        if (lite.state === 'error' || scoreless){
+          const retry = document.createElement('button');
+          retry.type = 'button';
+          retry.className = 'ghost-btn';
+          retry.textContent = '重试';
+          retry.addEventListener('click', () => {
+            lite.cache.delete(fen);
+            if (lite.state === 'error') lite.state = 'idle';
+            renderBranchHero();
+          });
+          bestLineEl.append(' ', retry);
+        }
       }
     }
     if (bcur === 0){
@@ -1440,7 +1506,7 @@ const SOUNDS = __SOUNDS_JSON__;
       curMoveEl.textContent = base === 0 ? '分支起点 · 初始局面' : '分支起点 · ' + fullMoveStr(moves[base - 1]);
     } else {
       const bm = activeBranch.moves[bcur - 1];
-      const n = Math.floor((activeBranch.basePly + bcur - 1) / 2) + 1;
+      const n = moveNumber(activeBranch.basePly + bcur - 1);
       curMoveEl.textContent = '变着 ' + (bm.color === 'w' ? n + '. ' : n + '… ') + bm.san;
     }
     const base = activeBranch.basePly;
@@ -1449,7 +1515,7 @@ const SOUNDS = __SOUNDS_JSON__;
         `<span class="hint">变着已到终局（第 ${bcur}/${activeBranch.moves.length} 步）· 按 ← 回看 · Esc 回主线</span>`;
     } else {
       moveStatusEl.innerHTML = `<span class="main">分支试走</span>` +
-        `<span class="hint">从主线「${esc(branchLabel(base))}」之后分叉 · 第 ${bcur}/${activeBranch.moves.length} 步 · 轮到${turn === 'w' ? '白方' : '黑方'} · 棋盘上直接点棋子→点落点可继续走，← → 步进，Esc 回主线</span>`;
+        `<span class="hint">从主线「${escHtml(branchLabel(base))}」之后分叉 · 第 ${bcur}/${activeBranch.moves.length} 步 · 轮到${turn === 'w' ? '白方' : '黑方'} · 棋盘上直接点棋子→点落点可继续走，← → 步进，Esc 回主线</span>`;
     }
   }
 
@@ -1472,7 +1538,7 @@ const SOUNDS = __SOUNDS_JSON__;
       const seqShort = seq.length > 42 ? seq.slice(0, 42) + '…' : seq;
       return `<button class="bchip${act}" data-bid="${br.id}" type="button" title="点开此分支">
         <span class="bn">分支 ${k + 1}</span>
-        <span class="bt">${esc(branchLabel(br.basePly))} → ${esc(seqShort)}</span>
+        <span class="bt">${escHtml(branchLabel(br.basePly))} → ${escHtml(seqShort)}</span>
         <span class="bx" data-del="${br.id}" title="删除">×</span>
       </button>`;
     }).join('');
@@ -1660,8 +1726,8 @@ const SOUNDS = __SOUNDS_JSON__;
     });
   }
 
-  // 点引擎首选（内置 Lite 给的分支内 PV）→ 把这步（及前面几步）接到当前分支
-  function wireLitePvClicks(pvSan){
+  // 把推荐着法接到当前分支，保留此前走过的着法。
+  function wireBranchPvClicks(pvSan){
     if (!pvSan || !pvSan.length) return;
     bestLineEl.querySelectorAll('.bl-mv[data-pvidx]').forEach(el => {
       el.title = '点这里：把引擎推荐的这一步接着走（追加到当前分支）';
@@ -1708,7 +1774,7 @@ const SOUNDS = __SOUNDS_JSON__;
   const lite = {
     worker: null, objUrl: null, state: 'idle', // idle | loading | ready | unavailable | error
     fen: null, searching: false, interrupted: false, pendingFen: null,
-    info: null, cache: new Map(), lastFlush: 0, timer: null,
+    info: null, cache: new Map(), lastFlush: 0, timer: null, deadline: null, error: '',
   };
   const LITE_MOVETIME = 650;
   const LITE_SHIM = `(function(){
@@ -1722,27 +1788,59 @@ const SOUNDS = __SOUNDS_JSON__;
       catch (e) { return realFetch ? realFetch(url, opts) : Promise.reject(e); }
     };
   })();\n`;
+  function liteRevokeUrl(){
+    if (!lite.objUrl) return;
+    URL.revokeObjectURL(lite.objUrl);
+    lite.objUrl = null;
+  }
+  function liteFail(message){
+    clearTimeout(lite.deadline);
+    lite.worker?.terminate();
+    liteRevokeUrl();
+    lite.worker = null;
+    lite.state = 'error';
+    lite.error = message;
+    lite.fen = lite.pendingFen = lite.info = null;
+    lite.searching = lite.interrupted = false;
+    scheduleLiteRender(true);
+  }
   function liteInit(){
     if (lite.worker || lite.state !== 'idle') return;
     if (!window.__SF_LITE__ || !window.Worker || !window.Blob){ lite.state = 'unavailable'; return; }
     lite.state = 'loading';
     try {
-      const boot = 'self.__SF_WASM_B64__="' + window.__SF_LITE__.wasm + '";' + LITE_SHIM;
-      const blob = new Blob([boot, window.__SF_LITE__.js], { type: 'text/javascript' });
-      const url = URL.createObjectURL(blob);
-      const w = new Worker(url);
-      lite.objUrl = url; // 等 uciok（worker 已加载脚本）后再 revoke，避免加载竞态
+      let w;
+      if (window.__SF_LITE__.workerUrl) {
+        const wasm = new URL(window.__SF_LITE__.wasmUrl, location.href);
+        const worker = new URL(window.__SF_LITE__.workerUrl, location.href);
+        worker.hash = encodeURIComponent(wasm.href);
+        w = new Worker(worker.href);
+      } else {
+        const boot = 'self.__SF_WASM_B64__="' + window.__SF_LITE__.wasm + '";' + LITE_SHIM;
+        const blob = new Blob([boot, window.__SF_LITE__.js], { type: 'text/javascript' });
+        lite.objUrl = URL.createObjectURL(blob);
+        w = new Worker(lite.objUrl);
+      }
       lite.worker = w;
-      w.onmessage = (ev) => { String(ev.data).split(/\r?\n/).forEach((s) => { if (s) liteOnMessage(s); }); };
-      w.onerror = () => { lite.state = 'error'; };
+      w.onmessage = (ev) => {
+        for (const line of String(ev.data).split(/\r?\n/)){
+          if (lite.worker !== w) break;
+          if (line.trim()) liteOnMessage(line.trim());
+        }
+      };
+      w.onerror = () => { if (lite.worker === w) liteFail('Stockfish 19 Lite 运行失败'); };
+      lite.deadline = setTimeout(() => liteFail('Stockfish 19 Lite 启动超时'), 15_000);
       w.postMessage('uci');
-    } catch(e){ lite.state = 'error'; }
+    } catch(e){ liteFail('Stockfish 19 Lite 启动失败'); }
   }
   function liteOnMessage(s){
     if (s === 'uciok'){
+      if (lite.state !== 'loading') return;
+      clearTimeout(lite.deadline);
       lite.state = 'ready';
-      if (lite.objUrl){ try { URL.revokeObjectURL(lite.objUrl); } catch(e){} lite.objUrl = null; }
-      try { lite.worker.postMessage('setoption name Hash value 32'); } catch(e){}
+      liteRevokeUrl();
+      try { lite.worker.postMessage('setoption name Hash value 32'); }
+      catch(e){ liteFail('Stockfish 19 Lite 初始化失败'); return; }
       if (lite.pendingFen){ const f = lite.pendingFen; lite.pendingFen = null; liteStart(f); }
       return;
     }
@@ -1761,10 +1859,11 @@ const SOUNDS = __SOUNDS_JSON__;
     }
     if (s.indexOf('bestmove') === 0){
       if (lite.searching){
+        clearTimeout(lite.deadline);
         const interrupted = lite.interrupted;
         lite.interrupted = false;
         lite.searching = false;
-        if (!interrupted && lite.fen && lite.info && lite.info.fen === lite.fen) liteStore(lite.fen, lite.info);
+        if (!interrupted) liteStore(lite.fen, lite.info);
         scheduleLiteRender(true);
       }
       if (lite.pendingFen){ const f = lite.pendingFen; lite.pendingFen = null; liteStart(f); }
@@ -1793,25 +1892,28 @@ const SOUNDS = __SOUNDS_JSON__;
     return { scoreType: info.scoreType, scoreRaw: info.scoreRaw, cpWhite, depth: info.depth, nodes: info.nodes, pvSan, turn };
   }
   function liteStore(fen, info){
+    let result = null;
     try {
-      lite.cache.set(fen, liteToResult(fen, info));
-      if (lite.cache.size > 300){ const k = lite.cache.keys().next().value; lite.cache.delete(k); }
+      if (info?.fen === fen) result = liteToResult(fen, info);
     } catch(e){}
+    lite.cache.set(fen, result);
+    if (lite.cache.size > 300) lite.cache.delete(lite.cache.keys().next().value);
   }
   function liteStart(fen){
     if (lite.state === 'loading'){ lite.pendingFen = fen; return; }
     if (lite.state !== 'ready') return;
     if (lite.searching){
-      if (lite.fen === fen) return;
-      lite.pendingFen = fen; lite.interrupted = true;
-      try { lite.worker.postMessage('stop'); } catch(e){}
+      if (lite.fen === fen && !lite.interrupted) return;
+      lite.pendingFen = fen;
+      liteInterrupt();
       return;
     }
     lite.fen = fen; lite.searching = true; lite.info = null; lite.interrupted = false;
+    lite.deadline = setTimeout(() => liteFail('Stockfish 19 Lite 评估超时'), 8_000);
     try {
       lite.worker.postMessage('position fen ' + fen);
       lite.worker.postMessage('go movetime ' + LITE_MOVETIME);
-    } catch(e){}
+    } catch(e){ liteFail('Stockfish 19 Lite 评估失败'); }
     scheduleLiteRender(true);
   }
   function liteRequest(fen){
@@ -1821,14 +1923,16 @@ const SOUNDS = __SOUNDS_JSON__;
     if (lite.state === 'idle') liteInit();
     if (lite.state === 'loading'){ lite.pendingFen = fen; return; }
     if (lite.state !== 'ready') return;
-    if (lite.searching && lite.fen === fen) return;
     liteStart(fen);
   }
   function liteCancelForExit(){
     lite.pendingFen = null;
-    if (lite.searching){
+    liteInterrupt();
+  }
+  function liteInterrupt(){
+    if (lite.searching && !lite.interrupted){
       lite.interrupted = true;
-      try { lite.worker.postMessage('stop'); } catch(e){}
+      try { lite.worker.postMessage('stop'); } catch(e){ liteFail('Stockfish 19 Lite 运行失败'); }
     }
   }
   function scheduleLiteRender(force){
@@ -1894,7 +1998,7 @@ const SOUNDS = __SOUNDS_JSON__;
     $('playBtn').title = playing ? '暂停 (空格)' : '自动播放 (空格)';
   }
   function startPlay(){
-    if (activeBranch){ activeBranch = null; selSq = null; render(); }
+    if (activeBranch){ activeBranch = null; selSq = null; liteCancelForExit(); render(); }
     if (cur >= N) seek(0);
     audioCtx(); preloadSounds(); // 在用户手势内创建/恢复 AudioContext，保证自动播放时能出声
     playing = true;
@@ -1943,8 +2047,8 @@ const SOUNDS = __SOUNDS_JSON__;
   });
 
   window.addEventListener('keydown', (ev) => {
-    const tag = (ev.target && ev.target.tagName || '').toLowerCase();
-    if (tag === 'input' || tag === 'textarea') return;
+    if (ev.defaultPrevented || document.querySelector('dialog[open]')) return;
+    if (ev.target?.closest?.('button, input, select, textarea, a, [contenteditable]') && ev.key !== 'Escape') return;
     if (ev.key === 'ArrowLeft'){ navPrev(); ev.preventDefault(); }
     else if (ev.key === 'ArrowRight'){ navNext(); ev.preventDefault(); }
     else if (ev.key === 'Home'){ navFirst(); ev.preventDefault(); }
