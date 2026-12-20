@@ -31,12 +31,13 @@ for (const file of [
   ...PIECE_KEYS.map((p) => path.join(PIECES_DIR, pieceFile(p))),
   ...Object.values(SOUND_FILES).map((name) => path.join(SOUNDS_DIR, name)),
   ...['js', 'wasm'].map((ext) => path.join(SF_LITE_DIR, LITE_FILE + '.' + ext)),
+  path.join(PUBLIC_DIR, 'assets', 'vendor', 'sf-lite-worker.js'),
 ]) {
   hash.update(path.basename(file));
   if (fs.existsSync(file)) hash.update(fs.readFileSync(file));
 }
-// Bump version when worker response headers (CSP) change so immutable caches refresh immediately.
-hash.update('worker-csp-wasm-unsafe-eval-v1');
+// Bump version when worker response headers (CSP) or bootstrapper change so immutable caches refresh immediately.
+hash.update('worker-boot-v2');
 const assetVersion = hash.digest('hex').slice(0, 16);
 
 function assetUrl(url) {
@@ -135,12 +136,16 @@ function escapeHtml(s) {
     .replace(/'/g, '&#39;');
 }
 
-function buildWebNav(meta, scriptTag) {
+function buildWebNav(meta, scriptTag, authState) {
   const safeId = encodeURIComponent(meta.id);
+  const needPass = Boolean(authState && authState.analyzeRequired);
   const categoryOptions = CATEGORIES.map((c) => {
     const sel = c.id === meta.category ? ' selected' : '';
     return `<option value="${escapeHtml(c.id)}"${sel}>${escapeHtml(c.label)}</option>`;
   }).join('');
+  const passFieldHtml = needPass
+    ? `\n      <label for="dlgPass">操作口令</label>\n      <input type="password" id="dlgPass" name="passcode" autocomplete="current-password" required placeholder="输入分析口令">`
+    : '';
 
   const tempBanner = meta.archived
     ? ''
@@ -153,9 +158,7 @@ function buildWebNav(meta, scriptTag) {
     <form method="dialog" id="archiveDlgForm">
       <h3>收录到历史对局档案</h3>
       <label for="dlgCat">归档目录</label>
-      <select id="dlgCat" name="category">${categoryOptions}</select>
-      <label for="dlgPass">操作口令</label>
-      <input type="password" id="dlgPass" name="passcode" autocomplete="current-password" required placeholder="输入分析口令">
+      <select id="dlgCat" name="category">${categoryOptions}</select>${passFieldHtml}
       <div class="dlg-err" id="dlgErr" role="alert"></div>
       <div class="dlg-actions">
         <button type="button" id="dlgCancelBtn">取消</button>
@@ -165,6 +168,7 @@ function buildWebNav(meta, scriptTag) {
   </dialog>
   ${scriptTag}
   (function(){
+    var needPass = ${needPass ? 'true' : 'false'};
     var btn = document.getElementById('openArchiveDlgBtn');
     var dlg = document.getElementById('archiveDlg');
     var form = document.getElementById('archiveDlgForm');
@@ -174,10 +178,12 @@ function buildWebNav(meta, scriptTag) {
     var cancelBtn = document.getElementById('dlgCancelBtn');
     var confirmBtn = document.getElementById('dlgConfirmBtn');
     if (!btn || !dlg) return;
-    try {
-      var saved = localStorage.getItem('chess_passcode');
-      if (saved) passEl.value = saved;
-    } catch(e){}
+    if (needPass && passEl){
+      try {
+        var saved = localStorage.getItem('chess_passcode');
+        if (saved) passEl.value = saved;
+      } catch(e){}
+    }
     btn.addEventListener('click', function(){
       errEl.textContent = '';
       if (typeof dlg.showModal === 'function') dlg.showModal();
@@ -185,19 +191,23 @@ function buildWebNav(meta, scriptTag) {
     cancelBtn.addEventListener('click', function(){ dlg.close(); });
     form.addEventListener('submit', function(e){
       e.preventDefault();
-      var code = passEl.value.trim();
-      if (!code){ errEl.textContent = '请输入口令'; passEl.focus(); return; }
+      var payload = { category: catEl.value };
+      if (needPass && passEl){
+        var code = passEl.value.trim();
+        if (!code){ errEl.textContent = '请输入口令'; passEl.focus(); return; }
+        payload.passcode = code;
+      }
       confirmBtn.disabled = true;
       errEl.textContent = '';
       fetch(${escapeJsonForScript('/api/games/' + safeId + '/archive')}, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ category: catEl.value, passcode: code })
+        body: JSON.stringify(payload)
       }).then(function(r){ return r.json().then(function(j){ return { ok: r.ok, data: j }; }); })
         .then(function(res){
           confirmBtn.disabled = false;
           if (!res.ok){ errEl.textContent = res.data.error || '收录失败'; return; }
-          passEl.value = '';
+          if (passEl) passEl.value = '';
           dlg.close();
           var banner = document.getElementById('tempBanner');
           if (banner){
@@ -270,17 +280,18 @@ function renderReview({ nav = '', vendorScripts, faviconLinks = '', data, pieces
     (token) => substitutions[token] ?? (title ? `<title>${title}</title>` : token));
 }
 
-function renderWebReviewPage(meta, data, nonce) {
+function renderWebReviewPage(meta, data, nonce, authState) {
   const title = `${escapeHtml(meta.white)} vs ${escapeHtml(meta.black)} (${escapeHtml(displayResult(meta.result))}) · 胜率复盘`;
   const scriptTag = nonce ? `<script nonce="${escapeHtml(nonce)}">` : '<script>';
   const lite = {
+    bootUrl: assetUrl('/assets/vendor/sf-lite-worker.js'),
     workerUrl: assetUrl('/assets/vendor/' + LITE_FILE + '.js'),
     wasmUrl: assetUrl('/assets/vendor/' + LITE_FILE + '.wasm'),
   };
   return renderReview({
     title, scriptTag, data,
     faviconLinks: getWebFaviconLinks(),
-    nav: buildWebNav(meta, scriptTag),
+    nav: buildWebNav(meta, scriptTag, authState),
     vendorScripts: `${scriptTag}window.__SF_LITE__=${escapeJsonForScript(lite)};</script>\n<script src="${assetUrl('/assets/vendor/chess-bundle.js')}"></script>`,
     piecesJson: escapeJsonForScript(WEB_PIECES),
     soundsJson: escapeJsonForScript(WEB_SOUNDS),

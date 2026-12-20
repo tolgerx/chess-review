@@ -3,7 +3,7 @@
 把国际象棋 PGN（Chess.com / Lichess 等）变成**单文件、离线、可交互的胜率复盘 HTML**，同时支持一键部署为**自托管在线复盘站**。
 
 > **在线体验（Demo）**：[https://chess.olgerx.dev](https://chess.olgerx.dev) · [历史对局档案](https://chess.olgerx.dev/archive)  
-> （浏览档案与复盘链接免口令；提交服务器 Stockfish 分析需要口令以控制算力。）
+> （免口令直接体验：可公开浏览历史档案、打开复盘页、提交 PGN 在线分析与变着试走。）
 
 ![主界面](screenshots/main.png)
 
@@ -50,8 +50,8 @@ ANALYZE_PASSCODE=your-analyze-pass ADMIN_PASSCODE=your-admin-pass npm start
 # 访问 http://127.0.0.1:3000
 ```
 
-- `ANALYZE_PASSCODE`：用于提交在线分析与补录临时局到档案。
-- `ADMIN_PASSCODE`：用于档案管理（移动目录、删除对局），也兼容分析与补录；若未设置则回退到 `ANALYZE_PASSCODE`。
+- `ANALYZE_PASSCODE`（可选）：配置后提交在线分析与补录临时局需要口令；不配置则为免口令开放模式（内置提交限频保护）。
+- `ADMIN_PASSCODE`（可选）：配置后档案管理（移动目录、删除对局）需要口令，也兼容分析与补录；若仅配置了 `ANALYZE_PASSCODE` 则回退到 `ANALYZE_PASSCODE`。
 
 ### Docker 部署
 

@@ -1485,7 +1485,7 @@ const SOUNDS = __SOUNDS_JSON__;
         const status = scoreless ? 'Stockfish 未返回评分' :
           lite.state === 'error' ? lite.error :
           lite.state === 'unavailable' ? '内置引擎不可用' :
-          lite.state === 'loading' ? 'Stockfish 19 Lite 启动中…' : 'Stockfish 19 Lite 评估中…';
+          lite.state === 'loading' ? (lite.statusText || 'Stockfish 19 Lite 启动中…') : 'Stockfish 19 Lite 评估中…';
         bestLineEl.textContent = status;
         if (lite.state === 'error' || scoreless){
           const retry = document.createElement('button');
@@ -1774,7 +1774,8 @@ const SOUNDS = __SOUNDS_JSON__;
   const lite = {
     worker: null, objUrl: null, state: 'idle', // idle | loading | ready | unavailable | error
     fen: null, searching: false, interrupted: false, pendingFen: null,
-    info: null, cache: new Map(), lastFlush: 0, timer: null, deadline: null, error: '',
+    info: null, cache: new Map(), lastFlush: 0, timer: null, deadline: null, maxDeadline: null,
+    statusText: '', error: '',
   };
   const LITE_MOVETIME = 650;
   const LITE_SHIM = `(function(){
@@ -1787,18 +1788,36 @@ const SOUNDS = __SOUNDS_JSON__;
       try { return Promise.resolve(new Response(wasmBuf, { status: 200, headers: { 'Content-Type': 'application/wasm' } })); }
       catch (e) { return realFetch ? realFetch(url, opts) : Promise.reject(e); }
     };
+    if (typeof WebAssembly !== 'undefined') {
+      WebAssembly.instantiateStreaming = function(source, imports){
+        return Promise.resolve(source)
+          .then(function(resp){ return resp.arrayBuffer(); })
+          .then(function(buf){ return WebAssembly.instantiate(buf, imports); });
+      };
+    }
   })();\n`;
+  function liteClearDeadlines(){
+    clearTimeout(lite.deadline);
+    clearTimeout(lite.maxDeadline);
+    lite.deadline = null;
+    lite.maxDeadline = null;
+  }
+  function liteArmStall(ms, message){
+    clearTimeout(lite.deadline);
+    lite.deadline = setTimeout(() => liteFail(message), ms);
+  }
   function liteRevokeUrl(){
     if (!lite.objUrl) return;
     URL.revokeObjectURL(lite.objUrl);
     lite.objUrl = null;
   }
   function liteFail(message){
-    clearTimeout(lite.deadline);
+    liteClearDeadlines();
     lite.worker?.terminate();
     liteRevokeUrl();
     lite.worker = null;
     lite.state = 'error';
+    lite.statusText = '';
     lite.error = message;
     lite.fen = lite.pendingFen = lite.info = null;
     lite.searching = lite.interrupted = false;
@@ -1808,9 +1827,16 @@ const SOUNDS = __SOUNDS_JSON__;
     if (lite.worker || lite.state !== 'idle') return;
     if (!window.__SF_LITE__ || !window.Worker || !window.Blob){ lite.state = 'unavailable'; return; }
     lite.state = 'loading';
+    lite.statusText = 'Stockfish 19 Lite 启动中…';
     try {
       let w;
-      if (window.__SF_LITE__.workerUrl) {
+      if (window.__SF_LITE__.bootUrl && window.__SF_LITE__.workerUrl && window.__SF_LITE__.wasmUrl) {
+        const boot = new URL(window.__SF_LITE__.bootUrl, location.href);
+        const wasm = new URL(window.__SF_LITE__.wasmUrl, location.href);
+        const worker = new URL(window.__SF_LITE__.workerUrl, location.href);
+        boot.hash = encodeURIComponent(wasm.href) + ',' + encodeURIComponent(worker.href);
+        w = new Worker(boot.href);
+      } else if (window.__SF_LITE__.workerUrl) {
         const wasm = new URL(window.__SF_LITE__.wasmUrl, location.href);
         const worker = new URL(window.__SF_LITE__.workerUrl, location.href);
         worker.hash = encodeURIComponent(wasm.href);
@@ -1828,25 +1854,51 @@ const SOUNDS = __SOUNDS_JSON__;
           if (line.trim()) liteOnMessage(line.trim());
         }
       };
-      w.onerror = () => { if (lite.worker === w) liteFail('Stockfish 19 Lite 运行失败'); };
-      lite.deadline = setTimeout(() => liteFail('Stockfish 19 Lite 启动超时'), 15_000);
+      w.onerror = (ev) => {
+        if (lite.worker === w) liteFail('Stockfish 19 Lite 运行失败' + (ev && ev.message ? '：' + ev.message : ''));
+      };
+      liteArmStall(25_000, 'Stockfish 19 Lite 下载超时（网络较慢，可点重试）');
+      lite.maxDeadline = setTimeout(() => liteFail('Stockfish 19 Lite 启动超时，请点重试'), 90_000);
       w.postMessage('uci');
     } catch(e){ liteFail('Stockfish 19 Lite 启动失败'); }
   }
   function liteOnMessage(s){
+    if (s.indexOf('__sf_progress ') === 0){
+      if (lite.state !== 'loading') return;
+      const parts = s.split(/\s+/);
+      const loaded = Number(parts[1]) || 0;
+      const total = Math.max(1, Number(parts[2]) || loaded || 1845971);
+      const pct = Math.min(99, Math.round((loaded * 100) / total));
+      lite.statusText = 'Stockfish 19 Lite 下载中 ' + pct + '% (' + (loaded / 1048576).toFixed(1) + '/' + (total / 1048576).toFixed(1) + ' MB)…';
+      liteArmStall(25_000, 'Stockfish 19 Lite 下载超时（网络较慢，可点重试）');
+      scheduleLiteRender(false);
+      return;
+    }
+    if (s.indexOf('__sf_status ') === 0){
+      if (lite.state !== 'loading') return;
+      lite.statusText = s.slice(12);
+      liteArmStall(25_000, 'Stockfish 19 Lite 启动超时，请点重试');
+      scheduleLiteRender(true);
+      return;
+    }
+    if (s.indexOf('__sf_error ') === 0){
+      liteFail('Stockfish 19 Lite 启动失败：' + s.slice(11));
+      return;
+    }
     if (s === 'uciok'){
       if (lite.state !== 'loading') return;
-      clearTimeout(lite.deadline);
+      liteClearDeadlines();
       lite.state = 'ready';
+      lite.statusText = '';
       liteRevokeUrl();
-      try { lite.worker.postMessage('setoption name Hash value 32'); }
+      try { lite.worker.postMessage('setoption name Hash value 16'); }
       catch(e){ liteFail('Stockfish 19 Lite 初始化失败'); return; }
       if (lite.pendingFen){ const f = lite.pendingFen; lite.pendingFen = null; liteStart(f); }
       return;
     }
     if (s.indexOf('info ') === 0){
       if (s.indexOf('lowerbound') >= 0 || s.indexOf('upperbound') >= 0) return; // fail-high/low 界限分不能当精确分缓存
-      if (s.indexOf(' score ') >= 0 && s.indexOf(' pv ') >= 0 && lite.searching){
+      if (s.indexOf(' score ') >= 0 && lite.searching){
         const sc = s.match(/ score (cp|mate) (-?\d+)/);
         if (!sc) return;
         const dm = s.match(/ depth (\d+)/);
@@ -1859,7 +1911,7 @@ const SOUNDS = __SOUNDS_JSON__;
     }
     if (s.indexOf('bestmove') === 0){
       if (lite.searching){
-        clearTimeout(lite.deadline);
+        liteClearDeadlines();
         const interrupted = lite.interrupted;
         lite.interrupted = false;
         lite.searching = false;
@@ -1909,7 +1961,7 @@ const SOUNDS = __SOUNDS_JSON__;
       return;
     }
     lite.fen = fen; lite.searching = true; lite.info = null; lite.interrupted = false;
-    lite.deadline = setTimeout(() => liteFail('Stockfish 19 Lite 评估超时'), 8_000);
+    liteArmStall(15_000, 'Stockfish 19 Lite 评估超时');
     try {
       lite.worker.postMessage('position fen ' + fen);
       lite.worker.postMessage('go movetime ' + LITE_MOVETIME);

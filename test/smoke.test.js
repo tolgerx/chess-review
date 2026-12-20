@@ -66,7 +66,7 @@ function reviewScripts(html) {
 }
 
 function readReviewData(html) {
-  const declarations = html.match(/const DATA = ([^\n]+);\nconst PIECES = ([^\n]+);\nconst SOUNDS = ([^\n]+);/);
+  const declarations = html.match(/const DATA = ([^\r\n]+);\r?\nconst PIECES = ([^\r\n]+);\r?\nconst SOUNDS = ([^\r\n]+);/);
   assert.ok(declarations);
   return declarations.slice(1).map(JSON.parse);
 }
@@ -125,10 +125,12 @@ test('generic helpers classify games, apply aliases, format timestamps and compu
   assert.notEqual(fpA, fpC);
 });
 
-async function startServer(t, { installAdminCode = true } = {}) {
+async function startServer(t, { installAnalyzeCode = true, installAdminCode = true } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chess-smoke-'));
-  const env = { ...process.env, HOST: '127.0.0.1', PORT: '0', DATA_DIR: dir, ANALYZE_PASSCODE: analyzeCode };
+  const env = { ...process.env, HOST: '127.0.0.1', PORT: '0', DATA_DIR: dir };
+  delete env.ANALYZE_PASSCODE;
   delete env.ADMIN_PASSCODE;
+  if (installAnalyzeCode) env.ANALYZE_PASSCODE = analyzeCode;
   if (installAdminCode) env.ADMIN_PASSCODE = adminCode;
 
   const child = spawn(process.execPath, ['src/server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -208,9 +210,11 @@ test('HTTP smoke tests with empty isolated store', { timeout: 60_000 }, async (t
       assert.equal(resp.status, 200, route);
       assert.match(resp.headers.get('content-type') || '', expectedType, route);
     }
-    const workerResp = await fetch(base + '/assets/vendor/stockfish-19-lite-single.js');
-    assert.equal(workerResp.status, 200);
-    assert.match(workerResp.headers.get('content-security-policy') || '', /script-src 'self' 'wasm-unsafe-eval'/);
+    for (const workerPath of ['/assets/vendor/sf-lite-worker.js', '/assets/vendor/stockfish-19-lite-single.js']) {
+      const workerResp = await fetch(base + workerPath);
+      assert.equal(workerResp.status, 200, workerPath);
+      assert.match(workerResp.headers.get('content-security-policy') || '', /script-src 'self' 'wasm-unsafe-eval'/, workerPath);
+    }
     for (const route of ['/', '/archive']) {
       const resp = await fetch(base + route);
       assert.match(resp.headers.get('content-security-policy') || '', /script-src 'self';/);
@@ -284,4 +288,28 @@ test('HTTP smoke tests with empty isolated store', { timeout: 60_000 }, async (t
     }
     assert.equal((await fetch(base + '/api/health')).status, 200);
   });
+});
+
+test('open mode allows analyze, archive, move and delete without passcodes', { timeout: 30_000 }, async (t) => {
+  const { base } = await startServer(t, { installAnalyzeCode: false, installAdminCode: false });
+  const gamesResp = await (await fetch(base + '/api/games')).json();
+  assert.deepEqual(gamesResp.auth, { analyzeRequired: false, adminRequired: false });
+  const homeHtml = await (await fetch(base + '/')).text();
+  assert.match(homeHtml, /id="passcodeGroup" hidden/);
+
+  const enq = await jsonRequest(base, '/api/analyze', 'POST', { pgn: '1.e4 *', depth: 14, saveToArchive: false });
+  assert.equal(enq.status, 202);
+  const { jobId } = await enq.json();
+  const stream = await fetch(base + '/api/jobs/' + jobId + '/stream', { signal: AbortSignal.timeout(20_000) });
+  assert.match(await stream.text(), /event: done\n/);
+  const { gameId } = await (await fetch(base + '/api/jobs/' + jobId)).json();
+  assert.ok(gameId.startsWith('t-'));
+
+  const reviewHtml = await (await fetch(base + '/game/' + gameId)).text();
+  assert.equal(reviewHtml.includes('id="dlgPass"'), false);
+  assert.match(reviewHtml, /"bootUrl":"\/assets\/vendor\/sf-lite-worker\.js\?v=[a-f0-9]+"/);
+
+  assert.equal((await jsonRequest(base, '/api/games/' + gameId + '/archive', 'POST', { category: 'study' })).status, 200);
+  assert.equal((await jsonRequest(base, '/api/games/' + gameId, 'PATCH', { category: 'other' })).status, 200);
+  assert.equal((await jsonRequest(base, '/api/games/' + gameId, 'DELETE', {})).status, 200);
 });

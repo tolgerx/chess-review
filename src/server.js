@@ -121,10 +121,37 @@ function clearAuthFailures(ip) {
   authFailures.delete(ip);
 }
 
+const PASSCODE_AUTH = {
+  analyzeRequired: Boolean(ANALYZE_DIGEST || ADMIN_DIGEST),
+  adminRequired: Boolean(ADMIN_DIGEST),
+};
+const ANALYZE_RATE_WINDOW_MS = 10 * 60 * 1000;
+const MAX_ANALYZE_PER_WINDOW = 20;
+const analyzeSubmissions = new Map();
+
+function checkAnalyzeRateLimit(ip) {
+  const now = Date.now();
+  for (const [k, v] of analyzeSubmissions.entries()) {
+    if (now - v.firstAt > ANALYZE_RATE_WINDOW_MS) analyzeSubmissions.delete(k);
+  }
+  const entry = analyzeSubmissions.get(ip);
+  if (!entry) {
+    if (analyzeSubmissions.size >= MAX_AUTH_ENTRIES) analyzeSubmissions.delete(analyzeSubmissions.keys().next().value);
+    analyzeSubmissions.set(ip, { count: 1, firstAt: now });
+    return true;
+  }
+  if (entry.count >= MAX_ANALYZE_PER_WINDOW) return false;
+  entry.count++;
+  return true;
+}
+
 function verifyPasscode(req, bodyPasscode, scope = 'analyze') {
   const adminOnly = scope === 'admin';
-  if (!(ADMIN_DIGEST || (!adminOnly && ANALYZE_DIGEST))) {
-    return { ok: false, status: 503, error: adminOnly ? '服务器尚未配置管理口令' : '服务器尚未配置分析口令' };
+  if (adminOnly && !ADMIN_DIGEST) {
+    return { ok: true, rememberPasscode: false };
+  }
+  if (!adminOnly && !ANALYZE_DIGEST && !ADMIN_DIGEST) {
+    return { ok: true, rememberPasscode: false };
   }
   const ip = scope + ':' + getClientIp(req);
   if (isRateLimited(ip)) {
@@ -440,6 +467,7 @@ const server = http.createServer(async (req, res) => {
           activeJob: Boolean(activeJobId),
           queueLength: jobQueue.length,
           authConfigured: Boolean(ANALYZE_DIGEST || ADMIN_DIGEST),
+          auth: PASSCODE_AUTH,
         });
       } catch (err) {
         console.error('[store] Health check failed:', err.message);
@@ -455,6 +483,15 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': assetCache,
       });
       return res.end(chessBundleBuf);
+    }
+    if (method === 'GET' && pathname === '/assets/vendor/sf-lite-worker.js') {
+      return serveFile(
+        res,
+        resolveStaticFile(PUBLIC_DIR, path.join(PUBLIC_DIR, 'assets', 'vendor', 'sf-lite-worker.js')),
+        assetCache,
+        'application/javascript; charset=utf-8',
+        { 'Content-Security-Policy': WORKER_CSP }
+      );
     }
     if (method === 'GET' && pathname === '/assets/vendor/stockfish-19-lite-single.js') {
       return serveFile(
@@ -487,7 +524,7 @@ const server = http.createServer(async (req, res) => {
       const found = store.getGame(id);
       if (!found) return renderNotFoundPage(res, '未找到该复盘对局，可能已过期或已被删除。');
       const nonce = crypto.randomBytes(16).toString('base64');
-      const html = renderWebReviewPage(found.meta, found.data, nonce);
+      const html = renderWebReviewPage(found.meta, found.data, nonce, PASSCODE_AUTH);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -498,7 +535,7 @@ const server = http.createServer(async (req, res) => {
 
     // Public archive API
     if (method === 'GET' && pathname === '/api/games') {
-      return sendJson(res, 200, store.listArchivedGames());
+      return sendJson(res, 200, { ...store.listArchivedGames(), auth: PASSCODE_AUTH });
     }
 
     // Download offline standalone HTML
@@ -529,11 +566,14 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // Analyze PGN endpoint (passcode required)
+    // Analyze PGN endpoint (passcode optional depending on server env)
     if (method === 'POST' && pathname === '/api/analyze') {
       const body = await readJsonBody(req);
       const auth = verifyPasscode(req, body.passcode);
       if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+      if (!PASSCODE_AUTH.analyzeRequired && !checkAnalyzeRateLimit(getClientIp(req))) {
+        return sendJson(res, 429, { error: '提交过于频繁，请稍后再试' });
+      }
 
       const pgn = typeof body.pgn === 'string' ? body.pgn.trim() : '';
       if (!pgn) return sendJson(res, 400, { error: '请粘贴 PGN 棋谱或上传 .pgn 文件' });

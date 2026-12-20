@@ -2,7 +2,9 @@
 
 (function () {
   const form = document.getElementById('analyzeForm');
+  const passcodeGroup = document.getElementById('passcodeGroup');
   const passInput = document.getElementById('passcodeInput');
+  let analyzeAuthRequired = false;
   const togglePassBtn = document.getElementById('togglePassBtn');
   const rememberPass = document.getElementById('rememberPass');
   const pgnInput = document.getElementById('pgnInput');
@@ -219,7 +221,7 @@
     const passcode = passInput.value.trim();
     const pgn = pgnInput.value.trim();
 
-    if (!passcode) {
+    if (analyzeAuthRequired && !passcode) {
       passInput.setAttribute('aria-invalid', 'true');
       showError('请输入分析口令');
       passInput.focus();
@@ -241,10 +243,12 @@
     submitBtn.textContent = '正在提交任务…';
 
     try {
+      const payload = { pgn, depth, saveToArchive: archived, category };
+      if (analyzeAuthRequired) payload.passcode = passcode;
       const resp = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode, pgn, depth, saveToArchive: archived, category }),
+        body: JSON.stringify(payload),
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
@@ -259,7 +263,7 @@
       }
 
       try {
-        if (rememberPass.checked && data.rememberPasscode) localStorage.setItem('chess_passcode', passcode);
+        if (analyzeAuthRequired && rememberPass.checked && data.rememberPasscode) localStorage.setItem('chess_passcode', passcode);
         else localStorage.removeItem('chess_passcode');
       } catch (err) {}
 
@@ -301,6 +305,12 @@
       const resp = await fetch('/api/games');
       if (!resp.ok) return;
       const data = await resp.json();
+      analyzeAuthRequired = Boolean(data.auth && data.auth.analyzeRequired);
+      if (passcodeGroup) passcodeGroup.hidden = !analyzeAuthRequired;
+      passInput.required = analyzeAuthRequired;
+      if (!analyzeAuthRequired) {
+        try { localStorage.removeItem('chess_passcode'); } catch (e) {}
+      }
       const counts = data.counts || {};
       const set = (id, val) => {
         const el = document.getElementById(id);

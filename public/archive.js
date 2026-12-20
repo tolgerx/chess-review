@@ -19,6 +19,7 @@
   let queryText = '';
   let adminMode = false;
   let adminPasscode = '';
+  let adminAuthRequired = false;
   let adminVerification = null;
   let loadRequest = 0;
   const tabButtons = new Map();
@@ -271,6 +272,13 @@
       renderGames();
       return;
     }
+    if (!adminAuthRequired) {
+      adminMode = true;
+      adminPasscode = '';
+      adminToggleBtn.textContent = '退出管理';
+      renderGames();
+      return;
+    }
     adminErr.hidden = true;
     adminPassInput.value = '';
     if (typeof adminDlg.showModal === 'function') adminDlg.showModal();
@@ -326,6 +334,7 @@
       const data = await resp.json();
       if (reqId !== loadRequest) return;
       archiveData = data;
+      adminAuthRequired = Boolean(archiveData.auth && archiveData.auth.adminRequired);
       navCountEl.textContent = String((archiveData.counts && archiveData.counts.all) || 0);
       renderTabs();
       renderGames();

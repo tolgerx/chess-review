@@ -32,7 +32,7 @@
         <p class="card-desc">使用服务器 Stockfish 19 逐手分析，生成可交互胜率曲线、分支试走与离线 HTML。默认<strong>自动收录到历史档案</strong>，也可勾选「一次性临时分析」不留存。</p>
 
         <form id="analyzeForm" action="/api/analyze" method="POST" novalidate>
-          <div class="form-group">
+          <div class="form-group" id="passcodeGroup" hidden>
             <label class="field-label" for="passcodeInput">分析口令 <span aria-hidden="true">*</span></label>
             <div class="password-row">
               <input
@@ -44,7 +44,6 @@
                 autocapitalize="none"
                 spellcheck="false"
                 enterkeyhint="next"
-                required
                 aria-describedby="passcodeHint"
                 placeholder="输入站长提供的口令">
               <button type="button" class="ghost-btn" id="togglePassBtn" aria-pressed="false" aria-label="显示口令">显示</button>
