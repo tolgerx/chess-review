@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const net = require('net');
 const store = require('./store');
 const { analyzePgn, ALLOWED_DEPTHS } = require('./analyzer');
+const { isCommentaryEnabled, generateGameCommentary } = require('./commentary');
 const {
   assetVersion,
   renderStaticPage,
@@ -127,22 +128,108 @@ const PASSCODE_AUTH = {
 };
 const ANALYZE_RATE_WINDOW_MS = 10 * 60 * 1000;
 const MAX_ANALYZE_PER_WINDOW = 20;
+const MAX_COMMENTARY_PER_WINDOW = 15;
+const MAX_COMMENTARY_ERRORS = 512;
+const COMMENTARY_ERROR = '点评生成失败，请稍后重试';
 const analyzeSubmissions = new Map();
+const commentarySubmissions = new Map();
+const commentaryInFlight = new Map();
+const commentaryGen = new Map();
+const commentaryErrors = new Map();
 
-function checkAnalyzeRateLimit(ip) {
-  const now = Date.now();
-  for (const [k, v] of analyzeSubmissions.entries()) {
-    if (now - v.firstAt > ANALYZE_RATE_WINDOW_MS) analyzeSubmissions.delete(k);
+function getCommentaryStatus(id, data) {
+  if (commentaryInFlight.has(id)) return 'pending';
+  if (data?.commentary) return 'ready';
+  if (commentaryErrors.has(id)) return 'error';
+  return 'idle';
+}
+
+function getCommentaryState(id, data) {
+  const status = getCommentaryStatus(id, data);
+  return {
+    enabled: isCommentaryEnabled(),
+    status,
+    error: status === 'error' ? (commentaryErrors.get(id)?.message || COMMENTARY_ERROR) : null,
+  };
+}
+
+function invalidateCommentary(id) {
+  commentaryGen.set(id, (commentaryGen.get(id) || 0) + 1);
+  commentaryInFlight.delete(id);
+  commentaryErrors.delete(id);
+}
+
+function startBackgroundCommentary(id, { force = false } = {}) {
+  if (!isCommentaryEnabled() || !isValidGameId(id)) return null;
+  const found = store.getGame(id);
+  if (!found) return null;
+  const pending = commentaryInFlight.get(id);
+  if (!force && pending) return pending.promise;
+  if (!force && found.data?.commentary) return null;
+
+  const token = (commentaryGen.get(id) || 0) + 1;
+  commentaryGen.set(id, token);
+  commentaryErrors.delete(id);
+  const promise = Promise.resolve()
+    .then(() => generateGameCommentary(found.data))
+    .then((commentary) => {
+      if (commentaryGen.get(id) !== token) return null;
+      const saved = store.saveGameCommentary(id, commentary);
+      if (!saved) {
+        const err = new Error('对局不存在或已过期');
+        err.status = 404;
+        throw err;
+      }
+      commentaryErrors.delete(id);
+      return saved;
+    })
+    .catch((err) => {
+      if (commentaryGen.get(id) === token) {
+        commentaryErrors.set(id, { message: COMMENTARY_ERROR, failedAt: Date.now() });
+        if (commentaryErrors.size > MAX_COMMENTARY_ERRORS) {
+          commentaryErrors.delete(commentaryErrors.keys().next().value);
+        }
+        console.warn(`[commentary ${id}] Failed:`, err.message);
+      }
+      throw err;
+    })
+    .finally(() => {
+      if (commentaryInFlight.get(id)?.token === token) commentaryInFlight.delete(id);
+    });
+  commentaryInFlight.set(id, { promise, token, startedAt: Date.now() });
+  return promise;
+}
+
+function launchBackgroundCommentary(id, options) {
+  try {
+    startBackgroundCommentary(id, options)?.catch(() => {});
+  } catch (err) {
+    console.warn(`[commentary ${id}] Could not start:`, err.message);
   }
-  const entry = analyzeSubmissions.get(ip);
+}
+
+function checkIpRateLimit(bucket, ip, maxCount) {
+  const now = Date.now();
+  for (const [k, v] of bucket.entries()) {
+    if (now - v.firstAt > ANALYZE_RATE_WINDOW_MS) bucket.delete(k);
+  }
+  const entry = bucket.get(ip);
   if (!entry) {
-    if (analyzeSubmissions.size >= MAX_AUTH_ENTRIES) analyzeSubmissions.delete(analyzeSubmissions.keys().next().value);
-    analyzeSubmissions.set(ip, { count: 1, firstAt: now });
+    if (bucket.size >= MAX_AUTH_ENTRIES) bucket.delete(bucket.keys().next().value);
+    bucket.set(ip, { count: 1, firstAt: now });
     return true;
   }
-  if (entry.count >= MAX_ANALYZE_PER_WINDOW) return false;
+  if (entry.count >= maxCount) return false;
   entry.count++;
   return true;
+}
+
+function checkAnalyzeRateLimit(ip) {
+  return checkIpRateLimit(analyzeSubmissions, ip, MAX_ANALYZE_PER_WINDOW);
+}
+
+function checkCommentaryRateLimit(ip) {
+  return checkIpRateLimit(commentarySubmissions, ip, MAX_COMMENTARY_PER_WINDOW);
 }
 
 function verifyPasscode(req, bodyPasscode, scope = 'analyze') {
@@ -245,23 +332,24 @@ function scheduleJobs() {
     },
   })
     .then((analysisData) => {
-      let saved;
-      if (job.upgradeGameId && store.getGameMeta(job.upgradeGameId)) {
-        saved = store.saveGame(analysisData, {
+      const saveUpgrade = (id) => {
+        // Keep the previous commentary visible while the deeper analysis gets its own.
+        const previous = isCommentaryEnabled() && store.getGame(id)?.data?.commentary;
+        return store.saveGame(previous ? { ...analysisData, commentary: previous } : analysisData, {
           archived: true,
-          replaceId: job.upgradeGameId,
+          replaceId: id,
           source: 'web-upload',
         });
+      };
+      let saved;
+      if (job.upgradeGameId && store.getGameMeta(job.upgradeGameId)) {
+        saved = saveUpgrade(job.upgradeGameId);
       } else if (job.saveToArchive) {
         const existing = job.fingerprint ? store.findArchivedByFingerprint(job.fingerprint) : null;
         if (existing && (existing.depth || 0) >= job.depth) {
           saved = existing;
         } else if (existing) {
-          saved = store.saveGame(analysisData, {
-            archived: true,
-            replaceId: existing.id,
-            source: 'web-upload',
-          });
+          saved = saveUpgrade(existing.id);
         } else {
           saved = store.saveGame(analysisData, {
             archived: true,
@@ -283,6 +371,7 @@ function scheduleJobs() {
       job.finishedAt = Date.now();
       broadcastJobEvent(job, 'done', publicJobView(job));
       closeJobListeners(job);
+      launchBackgroundCommentary(saved.id, { force: Boolean(saved.upgraded) });
     })
     .catch((err) => {
       console.error(`[job ${job.id}] Failed:`, err.message);
@@ -440,7 +529,18 @@ try { store.initStore(); } catch (err) { console.error('[store] Startup failed:'
 function maintainStore() {
   try { store.cleanupExpiredTempGames(); } catch (err) { console.error('[store] Maintenance failed:', err.message); }
   cleanupOldJobs();
-  pruneAuthFailures(Date.now());
+  const now = Date.now();
+  pruneAuthFailures(now);
+  for (const [id, { failedAt }] of commentaryErrors) {
+    if (now - failedAt > JOB_TTL_MS) commentaryErrors.delete(id);
+  }
+  try {
+    for (const id of commentaryGen.keys()) {
+      if (!commentaryInFlight.has(id) && !store.getGameMeta(id)) commentaryGen.delete(id);
+    }
+  } catch (err) {
+    console.warn('[commentary] Maintenance failed:', err.message);
+  }
 }
 maintainStore();
 setInterval(maintainStore, 60 * 60 * 1000).unref();
@@ -468,6 +568,7 @@ const server = http.createServer(async (req, res) => {
           queueLength: jobQueue.length,
           authConfigured: Boolean(ANALYZE_DIGEST || ADMIN_DIGEST),
           auth: PASSCODE_AUTH,
+          commentaryEnabled: isCommentaryEnabled(),
         });
       } catch (err) {
         console.error('[store] Health check failed:', err.message);
@@ -524,7 +625,7 @@ const server = http.createServer(async (req, res) => {
       const found = store.getGame(id);
       if (!found) return renderNotFoundPage(res, '未找到该复盘对局，可能已过期或已被删除。');
       const nonce = crypto.randomBytes(16).toString('base64');
-      const html = renderWebReviewPage(found.meta, found.data, nonce, PASSCODE_AUTH);
+      const html = renderWebReviewPage(found.meta, found.data, nonce, PASSCODE_AUTH, getCommentaryState(id, found.data));
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -720,12 +821,65 @@ const server = http.createServer(async (req, res) => {
       if (!isValidGameId(id)) return sendJson(res, 400, { error: '无效的对局 ID' });
       const result = store.promoteTempGame(id, body.category);
       if (!result) return sendJson(res, 404, { error: '未找到该对局' });
+      if (result.upgraded) {
+        const targetId = result.game.id;
+        if (store.getGame(targetId)?.data?.commentary) {
+          invalidateCommentary(targetId);
+        } else if (isCommentaryEnabled()) {
+          launchBackgroundCommentary(targetId, { force: true });
+        }
+      }
       return sendJson(res, 200, {
         ok: true,
         game: result.game,
         duplicate: result.duplicate,
         upgraded: result.upgraded,
       });
+    }
+
+    const commentaryMatch = pathname.match(/^\/api\/games\/(.*)\/commentary$/);
+    if ((method === 'GET' || method === 'POST') && commentaryMatch) {
+      if (method === 'POST' && !isCommentaryEnabled()) {
+        return sendJson(res, 503, { error: '服务器尚未配置点评 API' });
+      }
+      const id = commentaryMatch[1];
+      if (!isValidGameId(id)) return sendJson(res, 400, { error: '无效的对局 ID' });
+      const body = method === 'POST' ? await readJsonBody(req) : null;
+      const found = store.getGame(id);
+      if (!found) return sendJson(res, 404, { error: '未找到该对局' });
+      if (method === 'GET') {
+        return sendJson(res, 200, {
+          ok: true,
+          ...getCommentaryState(id, found.data),
+          commentary: found.data?.commentary || null,
+        });
+      }
+      const force = Boolean(body.force);
+      let pending = commentaryInFlight.get(id)?.promise;
+      if (!force && !pending && found.data?.commentary) {
+        return sendJson(res, 200, { ok: true, cached: true, commentary: found.data.commentary });
+      }
+      try {
+        if (force || !pending) {
+          if (!checkCommentaryRateLimit(getClientIp(req))) {
+            return sendJson(res, 429, { error: '点评生成过于频繁，请稍后再试' });
+          }
+          pending = startBackgroundCommentary(id, { force });
+        }
+        for (let attempt = 0; pending && attempt < 5; attempt++) {
+          const commentary = await pending;
+          if (commentary) return sendJson(res, 200, { ok: true, cached: false, commentary });
+          pending = commentaryInFlight.get(id)?.promise;
+        }
+        const latest = store.getGame(id);
+        if (!latest) return sendJson(res, 404, { error: '未找到该对局' });
+        if (latest.data?.commentary) {
+          return sendJson(res, 200, { ok: true, cached: false, commentary: latest.data.commentary });
+        }
+      } catch (err) {
+        if (err && err.status === 404) return sendJson(res, 404, { error: err.message });
+      }
+      return sendJson(res, 502, { error: COMMENTARY_ERROR });
     }
 
     // Update category or delete game (passcode required)
@@ -750,6 +904,7 @@ const server = http.createServer(async (req, res) => {
       if (!isValidGameId(id)) return sendJson(res, 400, { error: '无效的对局 ID' });
       const removed = store.deleteGame(id);
       if (!removed) return sendJson(res, 404, { error: '未找到该对局' });
+      invalidateCommentary(id);
       return sendJson(res, 200, { ok: true });
     }
 

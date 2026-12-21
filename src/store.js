@@ -348,6 +348,19 @@ function updateGameCategory(id, requestedCategory) {
   return updated;
 }
 
+function saveGameCommentary(id, commentary) {
+  if (!isValidGameId(id)) return null;
+  const items = loadIndex();
+  const meta = items.find((g) => g.id === id);
+  if (!meta || isExpired(meta)) return null;
+  const gamePath = path.join(GAMES_DIR, `${id}.json`);
+  if (!fs.existsSync(gamePath)) return null;
+  const data = JSON.parse(fs.readFileSync(gamePath, 'utf8'));
+  data.commentary = commentary;
+  writeFileAtomic(gamePath, JSON.stringify(data));
+  return commentary;
+}
+
 function deleteGame(id) {
   if (!isValidGameId(id)) return false;
   const items = loadIndex();
@@ -399,6 +412,7 @@ module.exports = {
   getGameMeta,
   getGame,
   saveGame,
+  saveGameCommentary,
   promoteTempGame,
   updateGameCategory,
   deleteGame,

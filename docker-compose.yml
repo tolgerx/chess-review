@@ -15,6 +15,11 @@ services:
       - DATA_DIR=/app/data
       - WORKERS=${WORKERS:-2}
       - SF_HASH_MB=${SF_HASH_MB:-64}
+      - SF_BIN=${SF_BIN:-/usr/local/bin/stockfish}
+      - LLM_BASE_URL=${LLM_BASE_URL:-}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_MODEL_NAME=${LLM_MODEL_NAME:-}
+      - LLM_TIMEOUT_MS=${LLM_TIMEOUT_MS:-90000}
     ports:
       - "3000:3000"
     volumes:

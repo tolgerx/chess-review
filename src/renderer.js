@@ -37,7 +37,7 @@ for (const file of [
   if (fs.existsSync(file)) hash.update(fs.readFileSync(file));
 }
 // Bump version when worker response headers (CSP) or bootstrapper change so immutable caches refresh immediately.
-hash.update('worker-boot-v2');
+hash.update('worker-boot-v4-commentary-v2');
 const assetVersion = hash.digest('hex').slice(0, 16);
 
 function assetUrl(url) {
@@ -280,19 +280,27 @@ function renderReview({ nav = '', vendorScripts, faviconLinks = '', data, pieces
     (token) => substitutions[token] ?? (title ? `<title>${title}</title>` : token));
 }
 
-function renderWebReviewPage(meta, data, nonce, authState) {
+function renderWebReviewPage(meta, data, nonce, authState, commentaryState = false) {
   const title = `${escapeHtml(meta.white)} vs ${escapeHtml(meta.black)} (${escapeHtml(displayResult(meta.result))}) · 胜率复盘`;
-  const scriptTag = nonce ? `<script nonce="${escapeHtml(nonce)}">` : '<script>';
+  const nonceAttr = nonce ? ` nonce="${escapeHtml(nonce)}"` : '';
+  const scriptTag = `<script${nonceAttr}>`;
   const lite = {
     bootUrl: assetUrl('/assets/vendor/sf-lite-worker.js'),
     workerUrl: assetUrl('/assets/vendor/' + LITE_FILE + '.js'),
     wasmUrl: assetUrl('/assets/vendor/' + LITE_FILE + '.wasm'),
   };
+  const state = typeof commentaryState === 'boolean' ? { enabled: commentaryState } : commentaryState;
+  const commentaryApi = {
+    enabled: Boolean(state?.enabled),
+    url: '/api/games/' + encodeURIComponent(meta.id) + '/commentary',
+    status: typeof state?.status === 'string' ? state.status : (data?.commentary ? 'ready' : 'idle'),
+    error: typeof state?.error === 'string' ? state.error : null,
+  };
   return renderReview({
     title, scriptTag, data,
     faviconLinks: getWebFaviconLinks(),
     nav: buildWebNav(meta, scriptTag, authState),
-    vendorScripts: `${scriptTag}window.__SF_LITE__=${escapeJsonForScript(lite)};</script>\n<script src="${assetUrl('/assets/vendor/chess-bundle.js')}"></script>`,
+    vendorScripts: `${scriptTag}window.__SF_LITE__=${escapeJsonForScript(lite)};window.__COMMENTARY_API__=${escapeJsonForScript(commentaryApi)};</script>\n<script${nonceAttr} src="${assetUrl('/assets/vendor/chess-bundle.js')}"></script>`,
     piecesJson: escapeJsonForScript(WEB_PIECES),
     soundsJson: escapeJsonForScript(WEB_SOUNDS),
   });

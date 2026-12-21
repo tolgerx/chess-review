@@ -13,7 +13,8 @@
 - **音效**：Lichess 开源 standard 音效（移动 / 吃子 / 将军 / 升变 / 终局），前进、回退都带音效
 - **直观的胜率图**：左侧胜率条 + 实时胜率曲线（下方白色 = 白方胜率，上方深色 = 黑方胜率；翻转棋盘时上下随动），带关键转折标注，可悬停 / 拖动跳转
 - **分支试走（branch）**：在棋盘任意局面直接点棋子走其他着法即开一条变着分支；变着局面由 **Stockfish 19 Lite** 在浏览器里实时评估（胜率条、分值、深度、引擎首选 PV 全活）；可切换 / 删除多条分支、点引擎 PV 一键进变着、顶部变着条逐步可点；分支仅存于本地浏览器内存，刷新即清空
-- **Stockfish 19 逐手分析**：默认深度 18、多 worker 并行；传递完整走法历史以正确识别三次重复与 50 步和棋规则；着法评价（最佳 / 不精确 / 失误 / 漏着）、关键转折、估算准确率
+- **Stockfish 19 逐手分析**：默认深度 18、多 worker 并行；Docker 镜像按 `TARGETARCH` 自动拉取原生 `arm64`/`amd64` Stockfish 19 二进制（未配置 `SF_BIN` 时自动回退 WASM）并启用单局面 `movetime` 上限防止复杂局面超时；传递完整走法历史以正确识别三次重复与 50 步和棋规则；着法评价（最佳 / 不精确 / 失误 / 漏着）、关键转折、估算准确率
+- **AI 棋友深度点评（可选，后台异步）**：接入任意 OpenAI 兼容大模型 API（如 DeepSeek），Stockfish 完成后立刻进入复盘页，点评在后台异步生成并自动无打扰刷新（保持滚动位置、自动播放与当前分支试走不被打断）；提供整盘定调、关键回合点评跳转，以及**黑白双方二级展开的结构性改进建议**
 - **将杀动画**：被将死的王弹一下 + CHECKMATE 字样
 - **两种使用形态**：
   - **CLI 离线导出**：输出为单个 HTML（约 2.7 MB，资源全部内嵌），双击即可离线打开
@@ -52,6 +53,8 @@ ANALYZE_PASSCODE=your-analyze-pass ADMIN_PASSCODE=your-admin-pass npm start
 
 - `ANALYZE_PASSCODE`（可选）：配置后提交在线分析与补录临时局需要口令；不配置则为免口令开放模式（内置提交限频保护）。
 - `ADMIN_PASSCODE`（可选）：配置后档案管理（移动目录、删除对局）需要口令，也兼容分析与补录；若仅配置了 `ANALYZE_PASSCODE` 则回退到 `ANALYZE_PASSCODE`。
+- `SF_BIN`（可选）：原生 Stockfish 二进制路径（Docker 镜像默认已内置 `/usr/local/bin/stockfish`）；留空时自动回退到 npm 包内嵌的 Stockfish 19 WASM。
+- `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL_NAME` / `LLM_TIMEOUT_MS`（可选）：配置 `LLM_API_KEY` 后启用后台异步 AI 深度点评与黑白双方建议（兼容 OpenAI Chat Completions 接口，默认模型 `deepseek-flash`，超时 `90000ms`）；不配置则关闭点评功能。
 
 ### Docker 部署
 
@@ -78,7 +81,7 @@ npm test
 | `analyze.js` | CLI 入口：PGN → analysis JSON（调用 `src/analyzer.js`） |
 | `build.js` | CLI 入口：analysis JSON → 离线单文件 HTML（调用 `src/renderer.js`） |
 | `template.html` | 复盘页模板（CLI 与 Web 共用） |
-| `src/` | Web 服务核心（`server.js`、`store.js`、`analyzer.js`、`analyze-worker.js`、`renderer.js`、`game-utils.js`） |
+| `src/` | Web 服务核心（`server.js`、`store.js`、`analyzer.js`、`analyze-worker.js`、`commentary.js`、`renderer.js`、`game-utils.js`） |
 | `public/` | Web 前端页面、样式与站点图标（`favicon.svg` / `png` / `ico`） |
 | `pieces_neo_webp/`、`sounds/` | 棋子与音效素材 |
 | `aliases.json` | 昵称映射（默认 `{}`） |

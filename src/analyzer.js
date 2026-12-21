@@ -10,10 +10,18 @@ const ALIASES_PATH = path.resolve(__dirname, '..', 'aliases.json');
 const WORKER_PATH = path.join(__dirname, 'analyze-worker.js');
 const MAX_PLIES = 400;
 const ALLOWED_DEPTHS = new Set([14, 18, 20]);
-const DEFAULT_WORKERS = Math.max(1, Math.min(4, Number(process.env.WORKERS || Math.min(2, os.cpus().length || 1))));
+const DEFAULT_WORKERS = Math.max(1, Math.min(8, Number(process.env.WORKERS || Math.min(2, os.cpus().length || 1))));
 const DEFAULT_HASH_MB = Math.max(16, Math.min(256, Number(process.env.SF_HASH_MB || 64)));
 const ENGINE_FLAVOR = process.env.SF_FLAVOR || 'single';
+const SF_BIN = String(process.env.SF_BIN || '').trim();
+const MOVETIME_BY_DEPTH = { 14: 6000, 18: 12000, 20: 25000 };
 const JOB_TIMEOUT_MS = 10 * 60 * 1000;
+
+function movetimeForDepth(depth, overrideMs) {
+  const n = Number(overrideMs);
+  if (Number.isFinite(n) && n >= 100) return Math.floor(n);
+  return MOVETIME_BY_DEPTH[depth] || 12000;
+}
 
 function loadAliases() {
   try {
@@ -165,6 +173,8 @@ async function analyzePgn(rawPgn, options = {}) {
   const depth = ALLOWED_DEPTHS.has(Number(options.depth)) ? Number(options.depth) : 18;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
   const workersCount = Math.max(1, Number(options.workers || DEFAULT_WORKERS));
+  const movetimeMs = movetimeForDepth(depth, options.movetimeMs);
+  const posDeadlineMs = Math.max(60_000, movetimeMs * 3);
 
   const { headers, startFen, plies, startState } = parsePgn(rawPgn);
   const startTurn = startFen.split(' ')[1] === 'b' ? 'b' : 'w';
@@ -211,6 +221,7 @@ async function analyzePgn(rawPgn, options = {}) {
   onProgress({ done: donePositions, total, plies: plies.length, depth, elapsedMs: 0, phase: 'starting' });
 
   let banner = '';
+  let engineMode = SF_BIN ? 'native' : 'wasm';
   const activeWorkers = [];
 
   try {
@@ -262,6 +273,8 @@ async function analyzePgn(rawPgn, options = {}) {
               depth,
               flavor: ENGINE_FLAVOR,
               hashMb: DEFAULT_HASH_MB,
+              sfBin: SF_BIN,
+              movetimeMs,
             },
           });
           activeWorkers.push(wrk);
@@ -271,6 +284,7 @@ async function analyzePgn(rawPgn, options = {}) {
             if (settled) return;
             if (m.initializing) setDeadline(wrk, 'readyok', 15_000);
             if (m.banner && !banner) banner = m.banner;
+            if (m.mode) engineMode = m.mode;
             if (m.error) {
               doneErr(new Error(m.error));
               return;
@@ -294,7 +308,7 @@ async function analyzePgn(rawPgn, options = {}) {
             }
             if (m.ready) {
               if (nextJob < jobs.length) {
-                setDeadline(wrk, '局面分析', 90_000);
+                setDeadline(wrk, '局面分析', posDeadlineMs);
                 wrk.postMessage({ job: jobs[nextJob++] });
               } else {
                 clearTimeout(deadlines.get(wrk));
@@ -325,7 +339,13 @@ async function analyzePgn(rawPgn, options = {}) {
   const engineName = (banner.match(/^Stockfish \d+/) || ['Stockfish 19'])[0];
   return {
     meta: headers,
-    engine: { name: engineName, detail: banner || 'Stockfish 19 WASM', flavor: ENGINE_FLAVOR, depth },
+    engine: {
+      name: engineName,
+      detail: banner || (engineMode === 'native' ? 'Stockfish 19 Native' : 'Stockfish 19 WASM'),
+      flavor: ENGINE_FLAVOR,
+      mode: engineMode,
+      depth,
+    },
     startFen,
     result: headers.Result,
     moves: plies,

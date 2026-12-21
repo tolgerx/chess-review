@@ -8,9 +8,11 @@ const os = require('node:os');
 const path = require('node:path');
 const { once } = require('node:events');
 const { test } = require('node:test');
+const { setTimeout: delay } = require('node:timers/promises');
 const vm = require('node:vm');
 
 const { parsePgn, analyzePgn } = require('../src/analyzer');
+const { buildCommentaryEndpoint, selectKeyMoves, normalizeCommentary } = require('../src/commentary');
 const { applyAliases, classifyGame, computeGameFingerprint, escapeJsonForScript, extractGameTimestamp } = require('../src/game-utils');
 const { renderWebReviewPage } = require('../src/renderer');
 
@@ -58,6 +60,14 @@ test('Stockfish analyzes claimable repetition and the continuing position', { ti
   assert.equal(data.result, '*');
   assert.equal(data.positions[8].drawClaim, 'threefold');
   assert.equal(data.positions[9].drawClaim, null);
+  assert.ok(data.positions.every((p) => p.depth > 0 && p.bestmoveUci));
+});
+
+test('sharp tactical game finishes cleanly under movetime cap without timing out', { timeout: 60_000 }, async () => {
+  const pgn = '1. e4 e5 2. Bc4 Nf6 3. b4 Bxb4 4. c3 Bd6 5. Nf3 O-O 6. h4 Nxe4 7. Ng5 Nc5 8. Qh5 h6 9. Nxf7 Qe8 10. O-O b5 11. Bd5 c6 12. Bf3 Rxf7 13. d4 exd4 14. cxd4 Nd3 15. Bxh6 gxh6 16. Qxh6 Bf4 17. Qg6+ Rg7 18. Qxe8+ Kh7 19. Be4+ Kh6 20. Qh8+ Rh7 21. Bxh7 Kh5 22. Bxd3+ Kg4 23. f3+ Kg3 1-0';
+  const data = await analyzePgn(pgn, { depth: 18, movetimeMs: 1200 });
+  assert.equal(data.result, '1-0');
+  assert.equal(data.moves.length, 46);
   assert.ok(data.positions.every((p) => p.depth > 0 && p.bestmoveUci));
 });
 
@@ -125,9 +135,9 @@ test('generic helpers classify games, apply aliases, format timestamps and compu
   assert.notEqual(fpA, fpC);
 });
 
-async function startServer(t, { installAnalyzeCode = true, installAdminCode = true } = {}) {
+async function startServer(t, { installAnalyzeCode = true, installAdminCode = true, extraEnv = {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chess-smoke-'));
-  const env = { ...process.env, HOST: '127.0.0.1', PORT: '0', DATA_DIR: dir };
+  const env = { ...process.env, HOST: '127.0.0.1', PORT: '0', DATA_DIR: dir, ...extraEnv };
   delete env.ANALYZE_PASSCODE;
   delete env.ADMIN_PASSCODE;
   if (installAnalyzeCode) env.ANALYZE_PASSCODE = analyzeCode;
@@ -236,10 +246,14 @@ test('HTTP smoke tests with empty isolated store', { timeout: 60_000 }, async (t
     const done = await (await fetch(base + '/api/jobs/' + jobId)).json();
     assert.equal(done.gameId.startsWith('u-'), true);
 
-    // Nonce CSP on web review page
+    // Nonce CSP on web review page (every script tag carries nonce)
     const pageResp = await fetch(base + '/game/' + done.gameId);
     assert.equal(pageResp.status, 200);
-    assert.match(pageResp.headers.get('content-security-policy') || '', /script-src 'self' 'nonce-/);
+    const csp = pageResp.headers.get('content-security-policy') || '';
+    const nonceMatch = csp.match(/script-src 'self' 'nonce-([^']+)'/);
+    assert.ok(nonceMatch);
+    const pageHtml = await pageResp.text();
+    assert.ok(reviewScripts(pageHtml).every((s) => s.attrs.includes('nonce="' + nonceMatch[1] + '"')));
 
     // Standalone offline download includes embedded SVG favicon
     const dlResp = await fetch(base + '/api/games/' + done.gameId + '/download');
@@ -312,4 +326,247 @@ test('open mode allows analyze, archive, move and delete without passcodes', { t
   assert.equal((await jsonRequest(base, '/api/games/' + gameId + '/archive', 'POST', { category: 'study' })).status, 200);
   assert.equal((await jsonRequest(base, '/api/games/' + gameId, 'PATCH', { category: 'other' })).status, 200);
   assert.equal((await jsonRequest(base, '/api/games/' + gameId, 'DELETE', {})).status, 200);
+});
+
+test('commentary helpers normalize fenced JSON and filter invalid plies', { timeout: 30_000 }, async () => {
+  assert.equal(buildCommentaryEndpoint('https://api.deepseek.com'), 'https://api.deepseek.com/v1/chat/completions');
+  assert.equal(buildCommentaryEndpoint('https://api.deepseek.com/'), 'https://api.deepseek.com/v1/chat/completions');
+  assert.equal(buildCommentaryEndpoint('https://example.com/v1'), 'https://example.com/v1/chat/completions');
+  assert.equal(buildCommentaryEndpoint('https://generativelanguage.googleapis.com/v1beta/openai/'), 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+
+  const sample = await analyzePgn('1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 4.Ba4 Nf6 *', { depth: 14 });
+  const key = selectKeyMoves(sample);
+  assert.ok(key.length >= 6 && key.length <= 10);
+  for (let i = 1; i < key.length; i++) assert.ok(key[i].ply > key[i - 1].ply);
+  assert.ok(key[0].fenBefore && key[0].matBefore && key[0].phase);
+
+  const raw = '```json\n' + JSON.stringify({
+    vibe: '互送大礼',
+    headline: '一场让人血压起伏的对局',
+    summary: '前半盘还挺稳，后面突然上头。\n最后总算抓住了机会。',
+    whiteNote: '白方抓机会果断',
+    blackNote: '黑方顺手送了一波',
+    whiteAdvice: {
+      diagnosis: '中局优势时容易走急。',
+      tips: ['优势局面先盯住对手的反击路线。', '动王前确认底线安全。'],
+      focus: '落子前多做一次对手最强应手检查。',
+    },
+    blackAdvice: {
+      diagnosis: '领先后防守不够耐心。',
+      tips: ['优势时优先换子简化局面。'],
+      focus: '别急着抓后，先把己方王安顿好。',
+    },
+    moves: [
+      { ply: 0, title: 'bad', comment: 'invalid zero' },
+      { ply: 9999, title: 'bad', comment: 'out of range' },
+      { ply: key[0].ply, title: '关键转折', comment: '这里顺手一走亏大了。' },
+      { ply: key[0].ply, title: 'dup', comment: 'should dedup' },
+    ],
+  }) + '\n```';
+  const normalized = normalizeCommentary(raw, sample, 'mock-model');
+  assert.equal(normalized.version, 2);
+  assert.equal(normalized.vibe, '互送大礼');
+  assert.equal(normalized.model, 'mock-model');
+  assert.equal(normalized.whiteAdvice.tips.length, 2);
+  assert.equal(normalized.blackAdvice.tips.length, 1);
+  assert.equal(normalized.moves.length, 1);
+  assert.equal(normalized.moves[0].ply, key[0].ply);
+  assert.ok(normalized.moves[0].moveStr);
+});
+
+test('AI commentary runs in the background, deduplicates requests and guards depth upgrades', { timeout: 60_000 }, async (t) => {
+  let calls = 0;
+  const gates = new Map();
+  function holdNextCall() {
+    const call = calls + 1;
+    let signalStarted;
+    let release;
+    const started = new Promise((resolve) => { signalStarted = resolve; });
+    const response = new Promise((resolve) => { release = resolve; });
+    gates.set(call, { signalStarted, response });
+    return { call, started, release };
+  }
+  const mockLlm = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', async () => {
+      const call = ++calls;
+      const gate = gates.get(call);
+      gates.delete(call);
+      gate?.signalStarted();
+      const fail = await gate?.response;
+      if (fail) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'boom' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        model: 'mock-deepseek',
+        choices: [{
+          message: {
+            content: JSON.stringify({
+              vibe: '轻松拿下',
+              headline: `<script>alert(1)</script> 稳稳收工 #${call}`,
+              summary: '开局很干脆。\n后面一路顺风。',
+              whiteNote: '白方节奏很舒服',
+              blackNote: '黑方有点跟不上',
+              whiteAdvice: {
+                diagnosis: '推进偏快但控场不错',
+                tips: ['继续保持先出子 <script>alert(2)</script> 的习惯。'],
+                focus: '注意残局王的活跃度',
+              },
+              blackAdvice: {
+                diagnosis: '开局应对偏被动',
+                tips: ['先解决王翼出子再考虑反击。'],
+                focus: '前 10 回合别重复动同一个子',
+              },
+              moves: [{ ply: 1, title: '开局亮剑', comment: '直接 <img src=x onerror=alert(1)> 抢中心。' }],
+            }),
+          },
+        }],
+      }));
+    });
+  });
+  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    mockLlm.close();
+    mockLlm.closeAllConnections();
+  });
+  const llmBase = `http://127.0.0.1:${mockLlm.address().port}`;
+
+  const { base } = await startServer(t, {
+    installAnalyzeCode: false,
+    installAdminCode: false,
+    extraEnv: { LLM_BASE_URL: llmBase, LLM_API_KEY: 'test-key', LLM_MODEL_NAME: 'mock-deepseek' },
+  });
+
+  const health = await (await fetch(base + '/api/health')).json();
+  assert.equal(health.commentaryEnabled, true);
+
+  async function analyze(pgn, depth = 14) {
+    const enq = await jsonRequest(base, '/api/analyze', 'POST', { pgn, depth });
+    assert.equal(enq.status, 202);
+    const { jobId } = await enq.json();
+    const stream = await fetch(base + '/api/jobs/' + jobId + '/stream', { signal: AbortSignal.timeout(20_000) });
+    const events = await stream.text();
+    const done = events.match(/^event: done\ndata: (.+)$/m);
+    assert.ok(done, events);
+    assert.doesNotMatch(events, /"phase":"commentary"/);
+    const job = JSON.parse(done[1]);
+    assert.equal(job.status, 'done');
+    return job.gameId;
+  }
+
+  const commentaryUrl = (id) => '/api/games/' + id + '/commentary';
+  async function getCommentary(id) {
+    const response = await fetch(base + commentaryUrl(id));
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  async function waitForCommentary(id, status) {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const state = await getCommentary(id);
+      if (state.status === status) return state;
+      await delay(25);
+    }
+    assert.fail(`Commentary for ${id} did not reach ${status}`);
+  }
+  async function postCommentary(id, body = {}) {
+    const response = await jsonRequest(base, commentaryUrl(id), 'POST', body);
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+
+  assert.equal((await fetch(base + commentaryUrl('a'))).status, 400);
+  assert.equal((await fetch(base + commentaryUrl('a%2Fb'))).status, 400);
+  assert.equal((await fetch(base + commentaryUrl('missing'))).status, 404);
+  assert.equal(calls, 0);
+
+  const firstGate = holdNextCall();
+  const gameId = await analyze('1.e4 e5 2.Nf3 Nc6 *');
+  await firstGate.started;
+  assert.deepEqual(await getCommentary(gameId), { ok: true, enabled: true, status: 'pending', commentary: null, error: null });
+  const pendingHtml = await (await fetch(base + '/game/' + gameId)).text();
+  assert.match(pendingHtml, /window\.__COMMENTARY_API__=\{[^\n]*"status":"pending"/);
+
+  const joined = postCommentary(gameId);
+  await Promise.race([delay(50), joined.then(() => assert.fail('POST resolved before the LLM gate opened'))]);
+  firstGate.release();
+  const generated = await joined;
+  assert.equal(generated.cached, false);
+  assert.equal(calls, 1);
+  const ready = await getCommentary(gameId);
+  assert.equal(ready.status, 'ready');
+  assert.deepEqual(ready.commentary, generated.commentary);
+
+  for (const route of ['/game/' + gameId, '/api/games/' + gameId + '/download']) {
+    const html = await (await fetch(base + route)).text();
+    assert.doesNotMatch(html, /<script>alert\([12]\)<\/script>|<img src=x onerror=/);
+    assert.equal(html.includes('window.__COMMENTARY_API__='), route.startsWith('/game/'));
+    const [data] = readReviewData(html);
+    assert.deepEqual(data.commentary, generated.commentary);
+  }
+  assert.equal(generated.commentary.version, 2);
+  assert.equal(generated.commentary.vibe, '轻松拿下');
+  assert.equal(generated.commentary.whiteAdvice.tips.length, 1);
+  assert.equal(generated.commentary.blackAdvice.focus, '前 10 回合别重复动同一个子');
+
+  const cached = await postCommentary(gameId);
+  assert.equal(cached.cached, true);
+  assert.deepEqual(cached.commentary, generated.commentary);
+  assert.equal(calls, 1);
+
+  const forceGate = holdNextCall();
+  const forcing = postCommentary(gameId, { force: true });
+  await forceGate.started;
+  const refreshing = await getCommentary(gameId);
+  assert.equal(refreshing.status, 'pending');
+  assert.deepEqual(refreshing.commentary, generated.commentary);
+  const latestForceGate = holdNextCall();
+  const latestForce = postCommentary(gameId, { force: true });
+  await latestForceGate.started;
+  forceGate.release();
+  await Promise.race([delay(50), forcing.then(() => assert.fail('Superseded POST resolved before the latest LLM gate opened'))]);
+  latestForceGate.release();
+  const forced = await latestForce;
+  assert.equal(forced.cached, false);
+  assert.ok(forced.commentary.headline.endsWith('#' + latestForceGate.call));
+  assert.deepEqual(await forcing, forced);
+  assert.equal(calls, 3);
+
+  const failingGate = holdNextCall();
+  const failedId = await analyze('1.d4 d5 2.c4 *');
+  await failingGate.started;
+  failingGate.release(true);
+  const failed = await waitForCommentary(failedId, 'error');
+  assert.equal(failed.commentary, null);
+  assert.equal(failed.error, '点评生成失败，请稍后重试');
+  const recovered = await postCommentary(failedId);
+  assert.deepEqual(await getCommentary(failedId), {
+    ok: true, enabled: true, status: 'ready', commentary: recovered.commentary, error: null,
+  });
+
+  const upgradePgn = '1.c4 e5 *';
+  const oldGate = holdNextCall();
+  const upgradeId = await analyze(upgradePgn);
+  await oldGate.started;
+  const oldPost = postCommentary(upgradeId);
+  await Promise.race([delay(50), oldPost.then(() => assert.fail('POST resolved before the old LLM gate opened'))]);
+  const newGate = holdNextCall();
+  assert.equal(await analyze(upgradePgn, 18), upgradeId);
+  await newGate.started;
+  assert.equal((await getCommentary(upgradeId)).status, 'pending');
+  newGate.release();
+  const upgraded = await waitForCommentary(upgradeId, 'ready');
+  assert.ok(upgraded.commentary.headline.endsWith('#' + newGate.call));
+  oldGate.release();
+  const superseded = await oldPost;
+  assert.equal(superseded.cached, false);
+  assert.deepEqual(superseded.commentary, upgraded.commentary);
+  assert.deepEqual(await getCommentary(upgradeId), upgraded);
+  assert.equal(calls, newGate.call);
+
+  // Deleting a game clears commentary state without crashing
+  assert.equal((await jsonRequest(base, '/api/games/' + upgradeId, 'DELETE', {})).status, 200);
+  assert.equal((await fetch(base + commentaryUrl(upgradeId))).status, 404);
 });
