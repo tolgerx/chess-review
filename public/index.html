@@ -4,36 +4,47 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>在线 PGN 复盘 · chess-review</title>
+  <meta name="description" content="使用 Stockfish 19 逐手分析国际象棋 PGN 棋谱，后台自动生成中英双语 AI 棋友深度点评，支持胜率曲线、分支试走与离线 HTML 导出。">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="chess-review">
+  <meta property="og:title" content="在线 PGN 复盘 · chess-review">
+  <meta property="og:description" content="使用 Stockfish 19 逐手分析国际象棋 PGN 棋谱，后台自动生成中英双语 AI 棋友深度点评，支持胜率曲线、分支试走与离线 HTML 导出。">
+  <meta name="twitter:card" content="summary">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="/favicon-32x32.png" sizes="32x32" type="image/png">
   <link rel="shortcut icon" href="/favicon.ico">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/styles.css">
 </head>
-<body>
+<body data-i18n-title="home_title">
   <div class="container">
     <header class="site-header">
       <a class="brand" href="/">
         <span class="brand-mark"><img src="/assets/pieces/wK.webp" alt=""></span>
         <span class="brand-text">
           <span>CHESS-REVIEW</span>
-          <strong>国际象棋复盘站</strong>
+          <strong data-i18n="brand_subtitle">国际象棋复盘站</strong>
         </span>
       </a>
-      <nav class="main-nav" aria-label="主导航">
-        <a class="nav-link" href="/" aria-current="page">在线上传复盘</a>
-        <a class="nav-link" href="/archive">历史对局档案 <span class="nav-badge num" id="navArchiveCount">0</span></a>
+      <div class="lang-switch" role="group" aria-label="语言切换" data-i18n-aria-label="lang_group_label">
+        <svg class="lang-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <button type="button" data-lang="zh" lang="zh-CN" aria-pressed="true">中文</button>
+        <button type="button" data-lang="en" lang="en" aria-pressed="false">EN</button>
+      </div>
+      <nav class="main-nav" aria-label="主导航" data-i18n-aria-label="nav_aria">
+        <a class="nav-link" href="/" aria-current="page" data-i18n="nav_analyze">在线上传复盘</a>
+        <a class="nav-link" href="/archive"><span data-i18n="nav_archive">历史对局档案</span> <span class="nav-badge num" id="navArchiveCount">—</span></a>
       </nav>
     </header>
 
     <main class="home-grid">
       <section class="card" aria-labelledby="analyzeHeading">
-        <h1 class="card-title" id="analyzeHeading">上传 PGN 即时复盘</h1>
-        <p class="card-desc">使用服务器 Stockfish 19 逐手分析，完成后立即进入复盘页；若配置了大模型 API，将在后台自动生成 <strong>AI 棋友深度点评</strong>（含黑白双方结构性改进建议）。支持可交互胜率曲线、分支试走与离线 HTML。默认<strong>自动收录到历史档案</strong>，也可勾选「一次性临时分析」不留存。</p>
+        <h1 class="card-title" id="analyzeHeading" data-i18n="analyze_heading">上传 PGN 即时复盘</h1>
+        <p class="card-desc" data-i18n-html="analyze_desc_html">Stockfish 19 逐手分析，附 <strong>AI 棋友深度点评</strong>、胜率曲线、分支试走与离线 HTML 导出。</p>
 
         <form id="analyzeForm" action="/api/analyze" method="POST" novalidate>
           <div class="form-group" id="passcodeGroup" hidden>
-            <label class="field-label" for="passcodeInput">分析口令 <span aria-hidden="true">*</span></label>
+            <label class="field-label" for="passcodeInput" data-i18n-html="passcode_label_html">分析口令 <span aria-hidden="true">*</span></label>
             <div class="password-row">
               <input
                 type="password"
@@ -45,25 +56,26 @@
                 spellcheck="false"
                 enterkeyhint="next"
                 aria-describedby="passcodeHint"
+                data-i18n-placeholder="passcode_placeholder"
                 placeholder="输入站长提供的口令">
               <button type="button" class="ghost-btn" id="togglePassBtn" aria-pressed="false" aria-label="显示口令">显示</button>
             </div>
-            <span class="field-hint" id="passcodeHint">浏览历史档案与分享链接免口令，仅提交服务器引擎分析需要口令。</span>
+            <span class="field-hint" id="passcodeHint" data-i18n="passcode_hint">浏览历史档案与分享链接免口令，仅提交服务器引擎分析需要口令。</span>
             <label class="check-inline" for="rememberPass">
               <input type="checkbox" id="rememberPass" checked>
-              <span>在此浏览器记住口令</span>
+              <span data-i18n="remember_pass">在此浏览器记住口令</span>
             </label>
           </div>
 
           <div class="form-group">
-            <label class="field-label" for="pgnInput">PGN 棋谱 <span aria-hidden="true">*</span></label>
+            <label class="field-label" for="pgnInput" data-i18n-html="pgn_label_html">PGN 棋谱 <span aria-hidden="true">*</span></label>
             <div class="dropzone" id="dropzone">
               <div class="drop-bar">
-                <span>支持直接粘贴文本，或拖入 / 选择 <code>.pgn</code> 文件</span>
+                <span data-i18n-html="drop_hint_html">支持直接粘贴文本，或拖入 / 选择 <code>.pgn</code> 文件</span>
                 <div>
                   <input type="file" id="pgnFile" accept=".pgn,.txt,text/plain" class="visually-hidden">
-                  <button type="button" class="ghost-btn sm" id="pickFileBtn">选择文件</button>
-                  <button type="button" class="ghost-btn sm" id="clearPgnBtn">清空</button>
+                  <button type="button" class="ghost-btn sm" id="pickFileBtn" data-i18n="pick_file">选择文件</button>
+                  <button type="button" class="ghost-btn sm" id="clearPgnBtn" data-i18n="clear_pgn">清空</button>
                 </div>
               </div>
               <textarea
@@ -73,45 +85,46 @@
                 required
                 spellcheck="false"
                 aria-describedby="pgnHint"
+                data-i18n-placeholder="pgn_placeholder"
                 placeholder='[Event "Live Chess"]&#10;[White "WhitePlayer"]&#10;[Black "BlackPlayer"]&#10;[Result "1-0"]&#10;&#10;1. e4 e5 2. Nf3 Nc6 ...'></textarea>
             </div>
-            <span class="field-hint" id="pgnHint">Chess.com / Lichess 导出的标准 PGN 均可（注释与变例会自动剔除）。</span>
+            <span class="field-hint" id="pgnHint" data-i18n="pgn_hint">支持 Chess.com / Lichess 标准 PGN。</span>
           </div>
 
           <fieldset class="option-set">
-            <legend>Stockfish 分析深度</legend>
+            <legend data-i18n="depth_legend">Stockfish 分析深度</legend>
             <div class="radio-grid">
               <label class="radio-card" for="depth14">
                 <input type="radio" id="depth14" name="depth" value="14">
-                <span><strong>快速 · d14</strong><small>约 5–15 秒</small></span>
+                <span><strong data-i18n="depth_14_label">快速 · d14</strong><small data-i18n="depth_14_hint">约 5–15 秒</small></span>
               </label>
               <label class="radio-card" for="depth18">
                 <input type="radio" id="depth18" name="depth" value="18" checked>
-                <span><strong>标准 · d18</strong><small>推荐，约 20–50 秒</small></span>
+                <span><strong data-i18n="depth_18_label">标准 · d18</strong><small data-i18n="depth_18_hint">推荐，约 20–50 秒</small></span>
               </label>
               <label class="radio-card" for="depth20">
                 <input type="radio" id="depth20" name="depth" value="20">
-                <span><strong>深度 · d20</strong><small>较慢，约 1–3 分钟</small></span>
+                <span><strong data-i18n="depth_20_label">精细 · d20</strong><small data-i18n="depth_20_hint">约 1–2 分钟</small></span>
               </label>
             </div>
           </fieldset>
 
           <div class="archive-box">
-            <div class="archive-cat-wrap" id="archiveCatWrap" style="margin-top:0">
-              <label class="field-label" for="categorySelect" style="font-size:13px">归档目录</label>
+            <div class="form-group" style="margin-bottom:10px">
+              <label class="field-label" for="categorySelect" data-i18n="category_label">归档目录</label>
               <select id="categorySelect" name="category">
-                <option value="auto">自动识别（推荐）</option>
-                <option value="match">实战对局</option>
-                <option value="study">重点研究</option>
-                <option value="bot">人机练习</option>
-                <option value="other">其他对局</option>
+                <option value="auto" data-i18n="category_auto">自动分类（默认）</option>
+                <option value="match" data-i18n="cat_match_label">实战对局</option>
+                <option value="study" data-i18n="cat_study_label">重点研究</option>
+                <option value="bot" data-i18n="cat_bot_label">人机练习</option>
+                <option value="other" data-i18n="cat_other_label">其他对局</option>
               </select>
             </div>
-            <label class="check-inline" for="tempOnly" style="margin-top:10px;color:var(--text);font-weight:600">
+            <label class="check-inline" for="tempOnly" style="margin-top:0;color:var(--text);font-weight:600">
               <input type="checkbox" id="tempOnly" name="tempOnly">
-              <span>一次性临时分析（不收录到历史档案）</span>
+              <span data-i18n="temp_only_label">一次性临时分析（不收录到历史档案）</span>
             </label>
-            <span class="field-hint">默认自动收录到历史档案；勾选后仅保留 7 天，可随时下载离线 HTML 或在复盘页补录。</span>
+            <span class="field-hint" data-i18n="temp_only_hint">临时分析保留 7 天，可随时在复盘页补录或下载离线 HTML。</span>
           </div>
 
           <button type="submit" class="primary-btn" id="submitBtn">开始 Stockfish 19 分析</button>
@@ -120,12 +133,12 @@
 
           <div class="progress-card" id="progressCard" role="status" aria-live="polite" hidden>
             <div class="progress-head">
-              <span id="progressTitle">正在准备分析任务…</span>
+              <span id="progressTitle" data-i18n="progress_preparing">正在准备分析任务…</span>
               <span class="num" id="progressPct">0%</span>
             </div>
             <progress id="progressBar" max="100" value="0">0%</progress>
             <div class="progress-meta">
-              <span id="progressDetail">等待引擎启动</span>
+              <span id="progressDetail" data-i18n="progress_waiting_engine">等待引擎启动</span>
               <span class="num" id="progressElapsed">0.0s</span>
             </div>
           </div>
@@ -133,50 +146,25 @@
       </section>
 
       <aside class="card" aria-labelledby="archiveSummaryHeading">
-        <h2 class="card-title" id="archiveSummaryHeading">历史对局复盘档案</h2>
-        <p class="card-desc">所有已留存的历史复盘均已按目录整理，点开即看、无需口令，分享链接可直接发给棋友。</p>
+        <h2 class="card-title" id="archiveSummaryHeading" data-i18n="archive_summary_heading">历史对局复盘档案</h2>
 
-        <div class="stat-list" id="archiveStats">
-          <a class="stat-item" href="/archive?cat=match">
-            <div>
-              <span class="label">实战对局</span>
-              <span class="sub">常规对战棋谱</span>
-            </div>
-            <span class="count" id="countMatch">—</span>
-          </a>
-          <a class="stat-item" href="/archive?cat=study">
-            <div>
-              <span class="label">重点研究</span>
-              <span class="sub">深入复盘与经典对局</span>
-            </div>
-            <span class="count" id="countStudy">—</span>
-          </a>
-          <a class="stat-item" href="/archive?cat=bot">
-            <div>
-              <span class="label">人机练习</span>
-              <span class="sub">与引擎或人机的练习局</span>
-            </div>
-            <span class="count" id="countBot">—</span>
-          </a>
-          <a class="stat-item" href="/archive?cat=other">
-            <div>
-              <span class="label">其他对局</span>
-              <span class="sub">其他未分类对局</span>
-            </div>
-            <span class="count" id="countOther">—</span>
-          </a>
-        </div>
+        <a class="stat-item archive-entry" href="/archive">
+          <div>
+            <span class="label" data-i18n="archive_entry_label">进入全部对局档案 →</span>
+            <span class="sub" data-i18n="archive_entry_sub">浏览全部对局，支持按棋手、开局与时制搜索</span>
+          </div>
+          <span class="count num" id="archiveTotalCount">—</span>
+        </a>
 
-        <a class="ghost-btn" href="/archive" style="width:100%;font-weight:600">进入历史对局档案 →</a>
-
-        <div class="recent-head">最近收录</div>
+        <div class="recent-head" data-i18n="recent_head">最近收录</div>
         <div class="recent-list" id="recentList">
-          <div class="dim" style="font-size:13px">正在读取档案…</div>
+          <div class="dim" style="font-size:13px" data-i18n="recent_loading">正在读取档案…</div>
         </div>
       </aside>
     </main>
   </div>
 
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

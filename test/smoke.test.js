@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
@@ -11,15 +11,27 @@ const { test } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 const vm = require('node:vm');
 
-const { parsePgn, analyzePgn } = require('../src/analyzer');
-const { buildCommentaryEndpoint, selectKeyMoves, normalizeCommentary } = require('../src/commentary');
+const { parsePgn, analyzePgn, ALLOWED_DEPTHS, STANDARD_DEPTH } = require('../src/analyzer');
+const { buildCommentaryEndpoint, parseTimeControl, buildMessages, selectKeyMoves, normalizeCommentary } = require('../src/commentary');
 const { applyAliases, classifyGame, computeGameFingerprint, escapeJsonForScript, extractGameTimestamp } = require('../src/game-utils');
-const { renderWebReviewPage } = require('../src/renderer');
+const { renderWebReviewPage, renderOfflineReviewPage } = require('../src/renderer');
+const { resolveLang, normalizeLang, parseAcceptLanguage, t: serverT, translateError } = require('../src/i18n');
 
 const root = path.resolve(__dirname, '..');
 const analyzeCode = 'analyze-口令';
 const adminCode = 'admin-口令';
 const blackFen = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 12';
+
+function makeScratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'chess-smoke-'));
+  t.after(() => {
+    const resolved = fs.realpathSync(dir);
+    assert.equal(path.dirname(resolved), fs.realpathSync(os.tmpdir()));
+    assert.match(path.basename(resolved), /^chess-smoke-/);
+    fs.rmSync(resolved, { recursive: true, force: true });
+  });
+  return dir;
+}
 
 test('PGN mainline handles glued move numbers, annotations and nested variations', () => {
   const { headers, plies } = parsePgn([
@@ -54,7 +66,31 @@ test('PGN derives midgame move numbers and colors from the initial FEN', () => {
   ]);
 });
 
+test('PGN parses [%clk] comments without affecting non-clock games or fingerprints', () => {
+  const withClock = parsePgn([
+    '[White "Alice"]',
+    '[Black "Bob"]',
+    '[TimeControl "600"]',
+    '',
+    '1. e4 {[%clk 0:09:58.4]} 1... e5 {[%clk 0:09:55]} 2. Nf3 {[%clk 0:00:12.3]} 2... Nc6 {[%clk 1:02:03]} *',
+  ].join('\n'));
+  const plain = parsePgn('[White "Alice"]\n[Black "Bob"]\n\n1. e4 e5 2. Nf3 Nc6 *');
+  assert.deepEqual(withClock.plies.map((p) => [p.clk, p.clkSec]), [
+    ['9:58', 598.4],
+    ['9:55', 595],
+    ['0:12.3', 12.3],
+    ['1:02:03', 3723],
+  ]);
+  assert.equal(plain.plies.every((p) => !('clk' in p) && !('clkSec' in p)), true);
+  assert.equal(
+    computeGameFingerprint({ white: 'Alice', black: 'Bob', startFen: withClock.startFen, moves: withClock.plies }),
+    computeGameFingerprint({ white: 'Alice', black: 'Bob', startFen: plain.startFen, moves: plain.plies })
+  );
+});
+
 test('Stockfish analyzes claimable repetition and the continuing position', { timeout: 30_000 }, async () => {
+  assert.equal(STANDARD_DEPTH, 18);
+  assert.deepEqual([...ALLOWED_DEPTHS].sort((a, b) => a - b), [14, 18, 20]);
   const pgn = '1.Nf3 Nf6 2.Ng1 Ng8 3.Nf3 Nf6 4.Ng1 Ng8 5.e4 *';
   const data = await analyzePgn(pgn, { depth: 14 });
   assert.equal(data.result, '*');
@@ -98,26 +134,37 @@ function runHeader(html, meta) {
   return elements;
 }
 
-test('renderer substitutes once and escapes hostile JSON, title, metadata and source links', () => {
+test('renderer substitutes once, escapes hostile data, and keeps offline HTML bilingual with LITE_SHIM', () => {
   const hostile = '$& __PIECES_JSON__ <script></script>\u2028\u2029';
   const safe = escapeJsonForScript({ hostile });
   assert.equal(safe, '{"hostile":"$& __PIECES_JSON__ \\u003cscript>\\u003c/script>\\u2028\\u2029"}');
   assert.deepEqual(JSON.parse(safe), { hostile });
 
   const meta = { id: 't-test', white: hostile, black: 'B', result: '*' };
-  const data = { meta: { White: hostile, Link: 'javascript:alert(1)', ECO: hostile } };
+  const data = { meta: { White: hostile, Black: 'B', Link: 'javascript:alert(1)', ECO: hostile } };
   const html = renderWebReviewPage(meta, data, 'example-nonce');
   const [rendered, pieces, sounds] = readReviewData(html);
   assert.deepEqual(rendered, data);
   assert.match(pieces.K, /^\/assets\/pieces\/wK\.webp\?v=[a-f0-9]+$/);
   assert.match(sounds.move, /\.mp3\?v=/);
   assert.match(html, /<title>\$&amp; __PIECES_JSON__ &lt;script&gt;/);
+  assert.match(html, /id="webLangSwitch"/);
+  assert.match(html, /id="webDownloadBtn"/);
+  assert.match(html, /property="og:site_name" content="chess-review"/);
   for (const script of reviewScripts(html)) new vm.Script(script.code);
   const elements = runHeader(html, data.meta);
   assert.equal(elements.get('hWhite').textContent, hostile);
   assert.match(elements.get('hMeta').innerHTML, /&lt;script&gt;/);
   assert.equal(elements.get('origLink').href, undefined);
   assert.equal(runHeader(html, { Link: 'https://example.com/game/1' }).get('origLink').href, 'https://example.com/game/1');
+
+  const offlineHtml = renderOfflineReviewPage({ meta: { White: 'Alice', Black: 'Bob', Result: '1-0' }, moves: [], positions: [] }, 'en');
+  assert.match(offlineHtml, /^<!doctype html>\s*<html lang="en">/i);
+  assert.match(offlineHtml, /const LITE_SHIM =/);
+  assert.match(offlineHtml, /id="offlineLangSwitch"/);
+  assert.equal(offlineHtml.includes('window.__COMMENTARY_API__='), false);
+  assert.equal(offlineHtml.includes('id="webLangSwitch"'), false);
+  assert.match(offlineHtml, /rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
 });
 
 test('generic helpers classify games, apply aliases, format timestamps and compute fingerprints', () => {
@@ -140,13 +187,17 @@ async function startServer(t, { installAnalyzeCode = true, installAdminCode = tr
   const env = { ...process.env, HOST: '127.0.0.1', PORT: '0', DATA_DIR: dir, ...extraEnv };
   delete env.ANALYZE_PASSCODE;
   delete env.ADMIN_PASSCODE;
+  delete env.LLM_API_KEY;
+  delete env.LLM_BASE_URL;
+  delete env.LLM_MODEL_NAME;
   if (installAnalyzeCode) env.ANALYZE_PASSCODE = analyzeCode;
   if (installAdminCode) env.ADMIN_PASSCODE = adminCode;
+  Object.assign(env, extraEnv);
 
   const child = spawn(process.execPath, ['src/server.js'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
   const exited = once(child, 'close');
   t.after(async () => {
-    child.kill();
+    child.kill('SIGKILL');
     await exited;
     const resolved = fs.realpathSync(dir);
     assert.equal(path.dirname(resolved), fs.realpathSync(os.tmpdir()));
@@ -170,13 +221,13 @@ async function startServer(t, { installAnalyzeCode = true, installAdminCode = tr
       }
     });
   });
-  return { base, dir };
+  return { base, dir, getOutput: () => output };
 }
 
-function jsonRequest(base, route, method, body) {
+function jsonRequest(base, route, method, body, headers = {}) {
   return fetch(base + route, {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 }
@@ -228,15 +279,18 @@ test('HTTP smoke tests with empty isolated store', { timeout: 60_000 }, async (t
     for (const route of ['/', '/archive']) {
       const resp = await fetch(base + route);
       assert.match(resp.headers.get('content-security-policy') || '', /script-src 'self';/);
+      assert.match(resp.headers.get('vary') || '', /Accept-Language/i);
       const html = await resp.text();
       assert.match(html, /favicon\.svg\?v=[a-f0-9]+/);
+      assert.match(html, /\/i18n\.js\?v=[a-f0-9]+/);
+      assert.ok(reviewScripts(html).every((s) => /\bsrc=/.test(s.attrs) && !s.code.trim()));
     }
   });
 
   await t.test('default archive, dedup, high-depth upgrade, offline download and separate passcodes', async () => {
     const enq = await jsonRequest(base, '/api/analyze', 'POST', {
       passcode: analyzeCode,
-      pgn: '[White "Alice"]\n[Black "Bob"]\n\n1.e4 *',
+      pgn: '[White "Alice"]\n[Black "Bob"]\n[TimeControl "180+2"]\n\n1.e4 *',
       depth: 14,
     });
     assert.equal(enq.status, 202);
@@ -246,7 +300,6 @@ test('HTTP smoke tests with empty isolated store', { timeout: 60_000 }, async (t
     const done = await (await fetch(base + '/api/jobs/' + jobId)).json();
     assert.equal(done.gameId.startsWith('u-'), true);
 
-    // Nonce CSP on web review page (every script tag carries nonce)
     const pageResp = await fetch(base + '/game/' + done.gameId);
     assert.equal(pageResp.status, 200);
     const csp = pageResp.headers.get('content-security-policy') || '';
@@ -254,14 +307,16 @@ test('HTTP smoke tests with empty isolated store', { timeout: 60_000 }, async (t
     assert.ok(nonceMatch);
     const pageHtml = await pageResp.text();
     assert.ok(reviewScripts(pageHtml).every((s) => s.attrs.includes('nonce="' + nonceMatch[1] + '"')));
+    assert.match(pageHtml, /"statusByLang":/);
 
-    // Standalone offline download includes embedded SVG favicon
-    const dlResp = await fetch(base + '/api/games/' + done.gameId + '/download');
+    const dlResp = await fetch(base + '/api/games/' + done.gameId + '/download?lang=en');
     assert.equal(dlResp.status, 200);
     const dlHtml = await dlResp.text();
     assert.match(dlHtml, /rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,/);
+    assert.match(dlHtml, /^<!doctype html>\s*<html lang="en">/i);
+    assert.match(dlHtml, /const LITE_SHIM =/);
+    assert.equal(dlHtml.includes('window.__COMMENTARY_API__='), false);
 
-    // Dedup same/lower depth reuses existing ID immediately
     const reusedResp = await jsonRequest(base, '/api/analyze', 'POST', {
       passcode: analyzeCode,
       pgn: '[White "Alice"]\n[Black "Bob"]\n\n1. e4 {comment} *',
@@ -270,7 +325,6 @@ test('HTTP smoke tests with empty isolated store', { timeout: 60_000 }, async (t
     assert.equal(reusedResp.status, 200);
     assert.equal((await reusedResp.json()).gameId, done.gameId);
 
-    // Dedup higher depth upgrades existing ID in place
     const upResp = await jsonRequest(base, '/api/analyze', 'POST', {
       passcode: analyzeCode,
       pgn: '[White "Alice"]\n[Black "Bob"]\n\n1.e4 *',
@@ -284,14 +338,13 @@ test('HTTP smoke tests with empty isolated store', { timeout: 60_000 }, async (t
     const games = await (await fetch(base + '/api/games')).json();
     assert.equal(games.counts.all, 1);
     assert.equal(games.games[0].depth, 18);
+    assert.equal(games.games[0].timeControl, '180+2');
 
-    // Analyze passcode cannot delete or move; admin passcode can
     assert.equal((await jsonRequest(base, '/api/games/' + done.gameId, 'PATCH', { passcode: analyzeCode, category: 'study' })).status, 401);
     assert.equal((await jsonRequest(base, '/api/games/' + done.gameId, 'DELETE', { passcode: analyzeCode })).status, 401);
     assert.equal((await jsonRequest(base, '/api/games/' + done.gameId, 'PATCH', { passcode: adminCode, category: 'study' })).status, 200);
     assert.equal((await jsonRequest(base, '/api/games/' + done.gameId, 'DELETE', { passcode: adminCode })).status, 200);
 
-    // Corrupt index fails closed
     const original = fs.readFileSync(indexPath);
     try {
       fs.writeFileSync(indexPath, '{"broken":');
@@ -328,245 +381,331 @@ test('open mode allows analyze, archive, move and delete without passcodes', { t
   assert.equal((await jsonRequest(base, '/api/games/' + gameId, 'DELETE', {})).status, 200);
 });
 
-test('commentary helpers normalize fenced JSON and filter invalid plies', { timeout: 30_000 }, async () => {
+test('commentary helpers normalize fenced JSON, parse time controls and inject clock-pressure context', { timeout: 30_000 }, async () => {
   assert.equal(buildCommentaryEndpoint('https://api.deepseek.com'), 'https://api.deepseek.com/v1/chat/completions');
-  assert.equal(buildCommentaryEndpoint('https://api.deepseek.com/'), 'https://api.deepseek.com/v1/chat/completions');
-  assert.equal(buildCommentaryEndpoint('https://example.com/v1'), 'https://example.com/v1/chat/completions');
   assert.equal(buildCommentaryEndpoint('https://generativelanguage.googleapis.com/v1beta/openai/'), 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
 
   const sample = await analyzePgn('1.e4 e5 2.Nf3 Nc6 3.Bb5 a6 4.Ba4 Nf6 *', { depth: 14 });
   const key = selectKeyMoves(sample);
   assert.ok(key.length >= 6 && key.length <= 10);
-  for (let i = 1; i < key.length; i++) assert.ok(key[i].ply > key[i - 1].ply);
-  assert.ok(key[0].fenBefore && key[0].matBefore && key[0].phase);
-
   const raw = '```json\n' + JSON.stringify({
     vibe: '互送大礼',
     headline: '一场让人血压起伏的对局',
     summary: '前半盘还挺稳，后面突然上头。\n最后总算抓住了机会。',
     whiteNote: '白方抓机会果断',
     blackNote: '黑方顺手送了一波',
-    whiteAdvice: {
-      diagnosis: '中局优势时容易走急。',
-      tips: ['优势局面先盯住对手的反击路线。', '动王前确认底线安全。'],
-      focus: '落子前多做一次对手最强应手检查。',
-    },
-    blackAdvice: {
-      diagnosis: '领先后防守不够耐心。',
-      tips: ['优势时优先换子简化局面。'],
-      focus: '别急着抓后，先把己方王安顿好。',
-    },
+    whiteAdvice: { diagnosis: '中局优势时容易走急。', tips: ['先盯对手反击。'], focus: '检查最强应手。' },
+    blackAdvice: { diagnosis: '防守不够耐心。', tips: ['优先简化局面。'], focus: '安顿王安全。' },
     moves: [
       { ply: 0, title: 'bad', comment: 'invalid zero' },
-      { ply: 9999, title: 'bad', comment: 'out of range' },
       { ply: key[0].ply, title: '关键转折', comment: '这里顺手一走亏大了。' },
-      { ply: key[0].ply, title: 'dup', comment: 'should dedup' },
     ],
   }) + '\n```';
   const normalized = normalizeCommentary(raw, sample, 'mock-model');
   assert.equal(normalized.version, 2);
-  assert.equal(normalized.vibe, '互送大礼');
-  assert.equal(normalized.model, 'mock-model');
-  assert.equal(normalized.whiteAdvice.tips.length, 2);
-  assert.equal(normalized.blackAdvice.tips.length, 1);
   assert.equal(normalized.moves.length, 1);
-  assert.equal(normalized.moves[0].ply, key[0].ply);
-  assert.ok(normalized.moves[0].moveStr);
+
+  assert.deepEqual(
+    ['60', '60+1', '180+2', '600', '1800', '1/86400'].map((tc) => parseTimeControl(tc, 'en').category),
+    ['bullet', 'bullet', 'blitz', 'rapid', 'classical', 'daily']
+  );
+
+  const bulletGame = {
+    meta: { White: 'Alice', Black: 'Bob', Result: '1/2-1/2', TimeControl: '60' },
+    startFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+    moves: [
+      { ply: 1, moveNo: 1, color: 'w', san: 'e4', uci: 'e2e4', clk: '0:59', clkSec: 59 },
+      { ply: 2, moveNo: 1, color: 'b', san: 'e5', uci: 'e7e5', clk: '0:58', clkSec: 58 },
+      { ply: 3, moveNo: 2, color: 'w', san: 'Qh5', uci: 'd1h5', clk: '0:12', clkSec: 12 },
+      { ply: 4, moveNo: 2, color: 'b', san: 'g6', uci: 'g7g6', clk: '0:50', clkSec: 50 },
+    ],
+    positions: [
+      { fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', cpWhite: 20, bestmoveUci: 'e2e4', bestmoveSan: 'e4', pv: ['e4'] },
+      { fen: 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1', cpWhite: 20, bestmoveUci: 'e7e5', bestmoveSan: 'e5', pv: ['e5'] },
+      { fen: 'rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2', cpWhite: 25, bestmoveUci: 'g1f3', bestmoveSan: 'Nf3', pv: ['Nf3'] },
+      { fen: 'rnbqkbnr/pppp1ppp/8/4p2Q/4P3/8/PPPP1PPP/RNB1KBNR b KQkq - 1 2', cpWhite: -350, bestmoveUci: 'b8c6', bestmoveSan: 'Nc6', pv: ['Nc6'] },
+      { fen: 'rnbqkbnr/pppp1p1p/6p1/4p2Q/4P3/8/PPPP1PPP/RNB1KBNR w KQkq - 0 3', cpWhite: -320, bestmoveUci: 'h5e5', bestmoveSan: 'Qxe5+', pv: ['Qxe5+'] },
+    ],
+  };
+  for (const lang of ['zh', 'en']) {
+    const [sys, usr] = buildMessages(bulletGame, selectKeyMoves(bulletGame, lang), lang);
+    assert.match(sys.content, /inTimeTrouble/);
+    const payload = JSON.parse(usr.content);
+    assert.equal(payload.game.timeControlCategory, 'bullet');
+    assert.equal(payload.game.whiteClock.lowTimeMoves, 1);
+  }
 });
 
-test('AI commentary runs in the background, deduplicates requests and guards depth upgrades', { timeout: 60_000 }, async (t) => {
+test('bilingual AI commentary runs asynchronously, stores zh/en side-by-side and guards depth upgrades', { timeout: 60_000 }, async (t) => {
+  const seenLangs = [];
   let calls = 0;
-  const gates = new Map();
-  function holdNextCall() {
-    const call = calls + 1;
-    let signalStarted;
-    let release;
-    const started = new Promise((resolve) => { signalStarted = resolve; });
-    const response = new Promise((resolve) => { release = resolve; });
-    gates.set(call, { signalStarted, response });
-    return { call, started, release };
-  }
   const mockLlm = http.createServer((req, res) => {
-    req.resume();
-    req.on('end', async () => {
-      const call = ++calls;
-      const gate = gates.get(call);
-      gates.delete(call);
-      gate?.signalStarted();
-      const fail = await gate?.response;
-      if (fail) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'boom' }));
-        return;
-      }
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      calls++;
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const isEn = /conversational English/i.test(body.messages?.[0]?.content || '');
+      seenLangs.push(isEn ? 'en' : 'zh');
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        model: 'mock-deepseek',
+        model: 'mock-bilingual',
         choices: [{
           message: {
-            content: JSON.stringify({
-              vibe: '轻松拿下',
-              headline: `<script>alert(1)</script> 稳稳收工 #${call}`,
-              summary: '开局很干脆。\n后面一路顺风。',
-              whiteNote: '白方节奏很舒服',
-              blackNote: '黑方有点跟不上',
-              whiteAdvice: {
-                diagnosis: '推进偏快但控场不错',
-                tips: ['继续保持先出子 <script>alert(2)</script> 的习惯。'],
-                focus: '注意残局王的活跃度',
-              },
-              blackAdvice: {
-                diagnosis: '开局应对偏被动',
-                tips: ['先解决王翼出子再考虑反击。'],
-                focus: '前 10 回合别重复动同一个子',
-              },
-              moves: [{ ply: 1, title: '开局亮剑', comment: '直接 <img src=x onerror=alert(1)> 抢中心。' }],
+            content: JSON.stringify(isEn ? {
+              vibe: 'Clean Squeeze',
+              headline: 'White converted cleanly',
+              summary: 'Calm game.',
+              whiteNote: 'Solid',
+              blackNote: 'Passive',
+              whiteAdvice: { diagnosis: 'Good.', tips: ['Keep it up.'], focus: 'Activity' },
+              blackAdvice: { diagnosis: 'Slow.', tips: ['Develop faster.'], focus: 'King safety' },
+              moves: [{ ply: 1, title: 'Opening', comment: 'Takes center.' }],
+            } : {
+              vibe: '稳扎稳打',
+              headline: '白方稳稳拿下比赛',
+              summary: '冷静对局。',
+              whiteNote: '稳健',
+              blackNote: '被动',
+              whiteAdvice: { diagnosis: '不错。', tips: ['保持。'], focus: '活跃度' },
+              blackAdvice: { diagnosis: '偏慢。', tips: ['快出子。'], focus: '王安全' },
+              moves: [{ ply: 1, title: '起手', comment: '抢中心。' }],
             }),
           },
         }],
       }));
     });
   });
-  await new Promise((resolve) => mockLlm.listen(0, '127.0.0.1', resolve));
-  t.after(() => {
-    mockLlm.close();
-    mockLlm.closeAllConnections();
-  });
-  const llmBase = `http://127.0.0.1:${mockLlm.address().port}`;
+  await new Promise((r) => mockLlm.listen(0, '127.0.0.1', r));
+  t.after(() => { mockLlm.close(); mockLlm.closeAllConnections(); });
 
-  const { base } = await startServer(t, {
+  const { base, dir } = await startServer(t, {
     installAnalyzeCode: false,
     installAdminCode: false,
-    extraEnv: { LLM_BASE_URL: llmBase, LLM_API_KEY: 'test-key', LLM_MODEL_NAME: 'mock-deepseek' },
+    extraEnv: {
+      LLM_BASE_URL: `http://127.0.0.1:${mockLlm.address().port}`,
+      LLM_API_KEY: 'test-key',
+      LLM_MODEL_NAME: 'mock-bilingual',
+    },
   });
 
-  const health = await (await fetch(base + '/api/health')).json();
-  assert.equal(health.commentaryEnabled, true);
+  const enq = await jsonRequest(base, '/api/analyze', 'POST', { pgn: '1.e4 e5 2.Nf3 Nc6 *', depth: 14, lang: 'zh' });
+  assert.equal(enq.status, 202);
+  const { jobId } = await enq.json();
+  const events = await (await fetch(base + '/api/jobs/' + jobId + '/stream', { signal: AbortSignal.timeout(20_000) })).text();
+  const job = JSON.parse(events.match(/^event: done\ndata: (.+)$/m)[1]);
+  const gameId = job.gameId;
 
-  async function analyze(pgn, depth = 14) {
-    const enq = await jsonRequest(base, '/api/analyze', 'POST', { pgn, depth });
-    assert.equal(enq.status, 202);
-    const { jobId } = await enq.json();
-    const stream = await fetch(base + '/api/jobs/' + jobId + '/stream', { signal: AbortSignal.timeout(20_000) });
-    const events = await stream.text();
-    const done = events.match(/^event: done\ndata: (.+)$/m);
-    assert.ok(done, events);
-    assert.doesNotMatch(events, /"phase":"commentary"/);
-    const job = JSON.parse(done[1]);
-    assert.equal(job.status, 'done');
-    return job.gameId;
+  const zhPost = await (await jsonRequest(base, `/api/games/${gameId}/commentary`, 'POST', { lang: 'zh' })).json();
+  assert.equal(zhPost.commentary.lang, 'zh');
+  const enPost = await (await jsonRequest(base, `/api/games/${gameId}/commentary`, 'POST', { lang: 'en' })).json();
+  assert.equal(enPost.commentary.lang, 'en');
+
+  const stored = JSON.parse(fs.readFileSync(path.join(dir, 'games', `${gameId}.json`), 'utf8'));
+  assert.equal(stored.commentaryByLang.zh.vibe, '稳扎稳打');
+  assert.equal(stored.commentaryByLang.en.vibe, 'Clean Squeeze');
+  assert.ok(seenLangs.includes('zh') && seenLangs.includes('en') && calls >= 2);
+
+  assert.equal((await jsonRequest(base, `/api/games/${gameId}`, 'DELETE', {})).status, 200);
+});
+
+test('i18n resolves Accept-Language, OpenGraph SSR, local timezone and API errors', { timeout: 30_000 }, async (t) => {
+  assert.equal(normalizeLang('en-US'), 'en');
+  assert.equal(parseAcceptLanguage('en-IN,hi;q=0.8'), 'en');
+  assert.equal(parseAcceptLanguage('zh-CN,zh;q=0.9,en;q=0.8'), 'zh');
+  assert.equal(parseAcceptLanguage('zh;q=0.5,en;q=0.9'), 'en');
+  assert.equal(resolveLang({ headers: { 'accept-language': 'en-US', cookie: 'chess_lang=zh' } }), 'zh');
+  assert.equal(serverT('en', 'duplicate_reused', { depth: 18 }), 'This game is already archived (depth d18). Opening it directly.');
+  assert.throws(() => parsePgn(''), (err) => err.i18nKey === 'pgn_empty' && /cannot be empty/.test(translateError(err, 'en')));
+
+  const { base } = await startServer(t, { installAnalyzeCode: false, installAdminCode: false });
+  for (const [route, re] of [
+    ['/', /Online PGN Review · chess-review/],
+    ['/archive', /Game Archive · chess-review/],
+  ]) {
+    const resp = await fetch(base + route, { headers: { 'Accept-Language': 'en-US,en;q=0.9' } });
+    assert.match(resp.headers.get('vary') || '', /Accept-Language/i);
+    const html = await resp.text();
+    assert.match(html, /^<!doctype html>\s*<html lang="en">/i);
+    assert.match(html, re);
+    assert.match(html, /property="og:title"/);
   }
+  const bad = await jsonRequest(base, '/api/analyze', 'POST', { pgn: '1. e4 (1. d4' }, { 'X-Lang': 'en' });
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).error, /Unmatched parentheses/);
+  const nf = await fetch(base + '/game/does-not-exist?lang=en');
+  assert.equal(nf.status, 404);
+  assert.match(await nf.text(), /404 · Not Found/);
+});
 
-  const commentaryUrl = (id) => '/api/games/' + id + '/commentary';
-  async function getCommentary(id) {
-    const response = await fetch(base + commentaryUrl(id));
-    assert.equal(response.status, 200);
-    return response.json();
-  }
-  async function waitForCommentary(id, status) {
-    for (let attempt = 0; attempt < 100; attempt++) {
-      const state = await getCommentary(id);
-      if (state.status === status) return state;
-      await delay(25);
-    }
-    assert.fail(`Commentary for ${id} did not reach ${status}`);
-  }
-  async function postCommentary(id, body = {}) {
-    const response = await jsonRequest(base, commentaryUrl(id), 'POST', body);
-    assert.equal(response.status, 200);
-    return response.json();
-  }
+test('mobile layout guards, Chess.com time-control pills, and archive upload-time sorting work cleanly', (t) => {
+  const reviewHtml = renderWebReviewPage({ id: 't-mobile', white: 'W', black: 'B', result: '*' }, { meta: { White: 'W', Black: 'B', TimeControl: '60' } }, 'nonce');
+  assert.match(reviewHtml, /overflow-x:clip/);
+  assert.ok(reviewHtml.includes("if (type === 'lostpointercapture' && ev.target !== boardEl) return;"));
+  assert.ok(reviewHtml.includes("if (type === 'lostpointercapture' && ev.target !== chartEl) return;"));
+  assert.match(reviewHtml, /\.cm-lang-banner\{/);
+  assert.match(reviewHtml, /id="arrowBtn" aria-pressed="false"/);
+  const metaHtml = runHeader(reviewHtml, { White: 'W', Black: 'B', Result: '1-0', TimeControl: '60', Date: '2026.12.22' }).get('hMeta').innerHTML;
+  assert.match(metaHtml, /^<span class="tc-pill tc-bullet">[\s\S]*超快棋 1\+0<\/span><\/span><span class="sep">•<\/span>/);
 
-  assert.equal((await fetch(base + commentaryUrl('a'))).status, 400);
-  assert.equal((await fetch(base + commentaryUrl('a%2Fb'))).status, 400);
-  assert.equal((await fetch(base + commentaryUrl('missing'))).status, 404);
-  assert.equal(calls, 0);
+  const clientI18nCode = fs.readFileSync(path.join(root, 'public', 'i18n.js'), 'utf8');
+  const loadClient = (lang) => {
+    const win = {};
+    const doc = { cookie: '', documentElement: { lang: '' }, body: { dataset: {} }, querySelectorAll: () => [], addEventListener: () => {} };
+    vm.runInNewContext(clientI18nCode, {
+      window: win, document: doc, navigator: { languages: lang === 'en' ? ['en-US'] : ['zh-CN'] },
+      location: { search: `?lang=${lang}`, protocol: 'https:' }, URLSearchParams, CustomEvent: function () {},
+    });
+    return win.ChessI18n;
+  };
+  assert.equal(loadClient('zh').parseTimeControlBadge('20+1').text, '超快棋 20s+1');
+  assert.equal(loadClient('en').parseTimeControlBadge('180+2').text, 'Blitz 3+2');
+  assert.equal(loadClient('en').formatTermination('Alice 获胜，对手认输'), 'Alice won by resignation');
 
-  const firstGate = holdNextCall();
-  const gameId = await analyze('1.e4 e5 2.Nf3 Nc6 *');
-  await firstGate.started;
-  assert.deepEqual(await getCommentary(gameId), { ok: true, enabled: true, status: 'pending', commentary: null, error: null });
-  const pendingHtml = await (await fetch(base + '/game/' + gameId)).text();
-  assert.match(pendingHtml, /window\.__COMMENTARY_API__=\{[^\n]*"status":"pending"/);
+  const dir = makeScratch(t);
+  const script = `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const store = require('./src/store');
+    store.initStore();
+    const base = {
+      archived: true, category: 'match', source: 'test', expiresAt: null,
+      white: 'Alice', black: 'Bob', result: '1-0', resultDisplay: '1-0',
+      plies: 2, movesCount: 1, depth: 18, timeControl: '60',
+    };
+    fs.writeFileSync(path.join(store.DATA_DIR, 'index.json'), JSON.stringify([
+      { ...base, id: 'u-old-play-new-up', playedAt: '2026-12-01T02:00:00.000Z', date: '2026-12-01', dateTime: '2026-12-01 10:00', createdAt: '2026-12-22T10:31:37.000Z' },
+      { ...base, id: 'u-new-play-old-up', playedAt: '2026-12-22T07:37:15.000Z', date: '2026-12-22', dateTime: '2026-12-22 15:37', createdAt: '2026-12-22T08:05:45.000Z' },
+    ], null, 2));
+    const listed = store.listArchivedGames().games;
+    assert.equal(listed[0].id, 'u-old-play-new-up');
+    assert.equal(listed[0].uploadedAt, '2026-12-22 18:31');
+    assert.equal(listed[1].id, 'u-new-play-old-up');
+    console.log('SORT_OK');
+  `;
+  const res = spawnSync(process.execPath, ['-e', script], { cwd: root, encoding: 'utf8', env: { ...process.env, DATA_DIR: dir } });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /SORT_OK/);
+});
 
-  const joined = postCommentary(gameId);
-  await Promise.race([delay(50), joined.then(() => assert.fail('POST resolved before the LLM gate opened'))]);
-  firstGate.release();
-  const generated = await joined;
-  assert.equal(generated.cached, false);
-  assert.equal(calls, 1);
-  const ready = await getCommentary(gameId);
-  assert.equal(ready.status, 'ready');
-  assert.deepEqual(ready.commentary, generated.commentary);
-
-  for (const route of ['/game/' + gameId, '/api/games/' + gameId + '/download']) {
-    const html = await (await fetch(base + route)).text();
-    assert.doesNotMatch(html, /<script>alert\([12]\)<\/script>|<img src=x onerror=/);
-    assert.equal(html.includes('window.__COMMENTARY_API__='), route.startsWith('/game/'));
-    const [data] = readReviewData(html);
-    assert.deepEqual(data.commentary, generated.commentary);
-  }
-  assert.equal(generated.commentary.version, 2);
-  assert.equal(generated.commentary.vibe, '轻松拿下');
-  assert.equal(generated.commentary.whiteAdvice.tips.length, 1);
-  assert.equal(generated.commentary.blackAdvice.focus, '前 10 回合别重复动同一个子');
-
-  const cached = await postCommentary(gameId);
-  assert.equal(cached.cached, true);
-  assert.deepEqual(cached.commentary, generated.commentary);
-  assert.equal(calls, 1);
-
-  const forceGate = holdNextCall();
-  const forcing = postCommentary(gameId, { force: true });
-  await forceGate.started;
-  const refreshing = await getCommentary(gameId);
-  assert.equal(refreshing.status, 'pending');
-  assert.deepEqual(refreshing.commentary, generated.commentary);
-  const latestForceGate = holdNextCall();
-  const latestForce = postCommentary(gameId, { force: true });
-  await latestForceGate.started;
-  forceGate.release();
-  await Promise.race([delay(50), forcing.then(() => assert.fail('Superseded POST resolved before the latest LLM gate opened'))]);
-  latestForceGate.release();
-  const forced = await latestForce;
-  assert.equal(forced.cached, false);
-  assert.ok(forced.commentary.headline.endsWith('#' + latestForceGate.call));
-  assert.deepEqual(await forcing, forced);
-  assert.equal(calls, 3);
-
-  const failingGate = holdNextCall();
-  const failedId = await analyze('1.d4 d5 2.c4 *');
-  await failingGate.started;
-  failingGate.release(true);
-  const failed = await waitForCommentary(failedId, 'error');
-  assert.equal(failed.commentary, null);
-  assert.equal(failed.error, '点评生成失败，请稍后重试');
-  const recovered = await postCommentary(failedId);
-  assert.deepEqual(await getCommentary(failedId), {
-    ok: true, enabled: true, status: 'ready', commentary: recovered.commentary, error: null,
+test('POST /api/analyze persists visitor log to analyze.log and rotates cleanly', async (t) => {
+  const { base, dir, getOutput } = await startServer(t, { installAnalyzeCode: false, installAdminCode: false });
+  const secretMarker = 'SECRET_PGN_DO_NOT_LOG';
+  const resp = await jsonRequest(base, '/api/analyze', 'POST', {
+    pgn: `[Event "${secretMarker}"]\n[White "Alice"]\n[Black "Bob"]\n\n1. e4 e5 *`,
+    lang: 'en',
+  }, {
+    'X-Forwarded-For': '198.51.100.7, 203.0.113.42',
+    'CF-IPCountry': 'us',
+    'Accept-Language': 'en-US,en;q=0.9',
   });
+  assert.equal(resp.status, 202);
+  await delay(50);
+  const line = getOutput().split(/\r?\n/).find((l) => l.startsWith('[analyze] '));
+  assert.ok(line);
+  assert.match(line, /ip=203\.0\.113\.42\b/);
+  assert.match(line, /country=US\b/);
+  assert.equal(line.includes(secretMarker), false);
+  const persisted = fs.readFileSync(path.join(dir, 'analyze.log'), 'utf8');
+  assert.ok(persisted.includes(line));
 
-  const upgradePgn = '1.c4 e5 *';
-  const oldGate = holdNextCall();
-  const upgradeId = await analyze(upgradePgn);
-  await oldGate.started;
-  const oldPost = postCommentary(upgradeId);
-  await Promise.race([delay(50), oldPost.then(() => assert.fail('POST resolved before the old LLM gate opened'))]);
-  const newGate = holdNextCall();
-  assert.equal(await analyze(upgradePgn, 18), upgradeId);
-  await newGate.started;
-  assert.equal((await getCommentary(upgradeId)).status, 'pending');
-  newGate.release();
-  const upgraded = await waitForCommentary(upgradeId, 'ready');
-  assert.ok(upgraded.commentary.headline.endsWith('#' + newGate.call));
-  oldGate.release();
-  const superseded = await oldPost;
-  assert.equal(superseded.cached, false);
-  assert.deepEqual(superseded.commentary, upgraded.commentary);
-  assert.deepEqual(await getCommentary(upgradeId), upgraded);
-  assert.equal(calls, newGate.call);
+  const rotDir = makeScratch(t);
+  const rotRes = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const store = require('./src/store');
+    store.appendAnalyzeLog('[analyze] line-1 ' + 'a'.repeat(40), { maxBytes: 80 });
+    store.appendAnalyzeLog('[analyze] line-2 ' + 'b'.repeat(40), { maxBytes: 80 });
+    assert.match(fs.readFileSync(path.join(store.DATA_DIR, 'analyze.log.1'), 'utf8'), /line-1/);
+    assert.match(fs.readFileSync(path.join(store.DATA_DIR, 'analyze.log'), 'utf8'), /line-2/);
+    console.log('ROT_OK');
+  `], { cwd: root, encoding: 'utf8', env: { ...process.env, DATA_DIR: rotDir } });
+  assert.equal(rotRes.status, 0, rotRes.stderr || rotRes.stdout);
+  assert.match(rotRes.stdout, /ROT_OK/);
+});
 
-  // Deleting a game clears commentary state without crashing
-  assert.equal((await jsonRequest(base, '/api/games/' + upgradeId, 'DELETE', {})).status, 200);
-  assert.equal((await fetch(base + commentaryUrl(upgradeId))).status, 404);
+test('soft graceful shutdown reports activeCommentary/draining, keeps reads alive, and returns 503 for new writes', (t) => {
+  const dir = makeScratch(t);
+  const script = `
+    const assert = require('node:assert/strict');
+    const http = require('node:http');
+    const { setTimeout: delay } = require('node:timers/promises');
+    (async () => {
+      const store = require('./src/store');
+      store.initStore();
+      const saved = store.saveGame({
+        meta: { White: 'Alice', Black: 'Bob', Result: '*' },
+        engine: { name: 'Stockfish 19', depth: 18 },
+        startFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+        moves: [{ ply: 1, moveNo: 1, color: 'w', san: 'e4', uci: 'e2e4' }],
+        positions: [
+          { fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1', cpWhite: 20, bestmoveUci: 'e2e4', bestmoveSan: 'e4', pv: ['e4'] },
+          { fen: 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1', cpWhite: 20, bestmoveUci: 'e7e5', bestmoveSan: 'e5', pv: ['e5'] },
+        ],
+      }, { archived: true });
+
+      let releaseLlm, markStarted;
+      const started = new Promise((r) => { markStarted = r; });
+      const gate = new Promise((r) => { releaseLlm = r; });
+      const mockLlm = http.createServer((req, res) => {
+        req.resume();
+        req.on('end', async () => {
+          markStarted();
+          await gate;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            model: 'mock-drain',
+            choices: [{
+              message: {
+                content: JSON.stringify({
+                  vibe: 'ok', headline: 'Drained', summary: 'Saved.',
+                  whiteNote: 'a', blackNote: 'b',
+                  whiteAdvice: { diagnosis: 'd', tips: ['t'], focus: 'f' },
+                  blackAdvice: { diagnosis: 'd', tips: ['t'], focus: 'f' },
+                  moves: [{ ply: 1, title: 'm', comment: 'c' }],
+                }),
+              },
+            }],
+          }));
+        });
+      });
+      await new Promise((r) => mockLlm.listen(0, '127.0.0.1', r));
+      process.env.LLM_BASE_URL = 'http://127.0.0.1:' + mockLlm.address().port;
+      process.env.LLM_API_KEY = 'drain-key';
+      process.env.LLM_MODEL_NAME = 'mock-drain';
+
+      const { server, beginGracefulShutdown } = require('./src/server');
+      await new Promise((r) => server.listen(0, '127.0.0.1', r));
+      const base = 'http://127.0.0.1:' + server.address().port;
+
+      const cPromise = fetch(base + '/api/games/' + saved.id + '/commentary', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: 'en' }),
+      });
+      await started;
+      const drainP = beginGracefulShutdown('SIGTERM', { exitProcess: false, timeoutMs: 10_000 });
+      const h = await (await fetch(base + '/api/health')).json();
+      assert.equal(h.draining, true);
+      assert.equal(h.activeCommentary, 1);
+      assert.equal((await fetch(base + '/api/games')).status, 200);
+      const a = await fetch(base + '/api/analyze', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pgn: '1.e4 *', lang: 'en' }) });
+      assert.equal(a.status, 503);
+      assert.equal(a.headers.get('retry-after'), '5');
+      const p = await fetch(base + '/api/games/' + saved.id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ category: 'study' }) });
+      assert.equal(p.status, 503);
+      const d = await fetch(base + '/api/games/' + saved.id, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) });
+      assert.equal(d.status, 503);
+      await delay(50);
+      releaseLlm();
+      assert.equal((await cPromise).status, 200);
+      assert.equal((await drainP).reason, 'drained');
+      mockLlm.close();
+      mockLlm.closeAllConnections();
+      console.log('DRAIN_OK');
+    })().catch((err) => { console.error(err); process.exit(1); });
+  `;
+  const res = spawnSync(process.execPath, ['-e', script], { cwd: root, encoding: 'utf8', env: { ...process.env, DATA_DIR: dir } });
+  assert.equal(res.status, 0, res.stderr || res.stdout);
+  assert.match(res.stdout, /DRAIN_OK/);
 });

@@ -6,7 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const net = require('net');
 const store = require('./store');
-const { analyzePgn, ALLOWED_DEPTHS } = require('./analyzer');
+const { analyzePgn, ALLOWED_DEPTHS, STANDARD_DEPTH } = require('./analyzer');
 const { isCommentaryEnabled, generateGameCommentary } = require('./commentary');
 const {
   assetVersion,
@@ -16,7 +16,8 @@ const {
   renderOfflineReviewPage,
   buildDownloadFilename,
 } = require('./renderer');
-const { VALID_CATEGORY_IDS, computeGameFingerprint, isValidGameId } = require('./game-utils');
+const { computeGameFingerprint, isValidGameId, VALID_CATEGORY_IDS } = require('./game-utils');
+const { resolveLang, normalizeLang, t, translateError } = require('./i18n');
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -36,6 +37,7 @@ const AUTH_WINDOW_MS = 10 * 60 * 1000;
 const MAX_AUTH_FAILURES = 10;
 const MAX_AUTH_ENTRIES = 4096;
 const MAX_JOB_LISTENERS = 10;
+const SHUTDOWN_TIMEOUT_MS = Number(process.env.SHUTDOWN_TIMEOUT_MS || 85_000);
 
 function pageCsp(nonce) {
   const scripts = nonce ? "'self' 'nonce-" + nonce + "' 'wasm-unsafe-eval' blob:" : "'self'";
@@ -60,7 +62,6 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
-// Pre-compute SHA-256 digest of configured passcode for constant-time comparison
 function sha256(str) {
   return crypto.createHash('sha256').update(String(str), 'utf8').digest();
 }
@@ -68,7 +69,6 @@ function sha256(str) {
 const ANALYZE_DIGEST = ANALYZE_PASSCODE ? sha256(ANALYZE_PASSCODE) : null;
 const ADMIN_DIGEST = ADMIN_PASSCODE ? sha256(ADMIN_PASSCODE) : null;
 
-// Per-IP failed auth rate limiter
 const authFailures = new Map();
 
 function normalizeIp(ip) {
@@ -83,8 +83,44 @@ function normalizeIp(ip) {
 function getClientIp(req) {
   const peer = normalizeIp(req.socket.remoteAddress || 'unknown');
   const trusted = peer === '::1' || /^(?:127\.|10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(peer);
+  if (!trusted) return peer;
   const realIp = typeof req.headers['x-real-ip'] === 'string' ? req.headers['x-real-ip'].trim() : '';
-  return trusted && net.isIP(realIp) ? normalizeIp(realIp) : peer;
+  if (net.isIP(realIp)) return normalizeIp(realIp);
+  const xff = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'] : '';
+  if (xff) {
+    const hops = xff.split(',').map((s) => s.trim()).filter(Boolean);
+    for (let i = hops.length - 1; i >= 0; i--) {
+      if (net.isIP(hops[i])) return normalizeIp(hops[i]);
+    }
+  }
+  return peer;
+}
+
+function sanitizeLogValue(val, maxLen = 120) {
+  return String(val ?? '').replace(/[\r\n\t"]+/g, ' ').trim().slice(0, maxLen);
+}
+
+function logAnalyzeAccess(req, info = {}) {
+  const ip = sanitizeLogValue(getClientIp(req) || 'unknown', 64);
+  const rawCountry = req.headers['cf-ipcountry'] || req.headers['x-country-code'] || req.headers['x-vercel-ip-country'] || '';
+  const countryMatch = String(rawCountry).trim().toUpperCase().match(/^[A-Z]{2,16}$/);
+  const country = countryMatch ? countryMatch[0] : '-';
+  const acceptLang = sanitizeLogValue(req.headers['accept-language'], 120) || '-';
+  const parts = [
+    `[analyze] ${new Date().toISOString()}`,
+    `ip=${ip}`,
+    `country=${country}`,
+    `lang=${sanitizeLogValue(info.lang || 'zh', 8)}`,
+    `acceptLang="${acceptLang}"`,
+    `outcome=${sanitizeLogValue(info.outcome || 'unknown', 32)}`,
+  ];
+  if (info.saveToArchive !== undefined) parts.push(`archive=${Boolean(info.saveToArchive)}`);
+  if (info.gameId) parts.push(`game=${sanitizeLogValue(info.gameId, 64)}`);
+  if (info.jobId) parts.push(`job=${sanitizeLogValue(info.jobId, 64)}`);
+  if (info.players) parts.push(`players="${sanitizeLogValue(info.players, 80)}"`);
+  const line = parts.join(' ');
+  console.log(line);
+  store.appendAnalyzeLog(line);
 }
 
 function isRateLimited(ip) {
@@ -99,7 +135,6 @@ function isRateLimited(ip) {
 }
 
 function pruneAuthFailures(now) {
-  // Entries are kept in insertion order with fixed expiry windows.
   for (const [key, entry] of authFailures) {
     if (now - entry.firstAt <= AUTH_WINDOW_MS) break;
     authFailures.delete(key);
@@ -130,73 +165,98 @@ const ANALYZE_RATE_WINDOW_MS = 10 * 60 * 1000;
 const MAX_ANALYZE_PER_WINDOW = 20;
 const MAX_COMMENTARY_PER_WINDOW = 15;
 const MAX_COMMENTARY_ERRORS = 512;
-const COMMENTARY_ERROR = '点评生成失败，请稍后重试';
 const analyzeSubmissions = new Map();
 const commentarySubmissions = new Map();
 const commentaryInFlight = new Map();
 const commentaryGen = new Map();
 const commentaryErrors = new Map();
 
-function getCommentaryStatus(id, data) {
-  if (commentaryInFlight.has(id)) return 'pending';
-  if (data?.commentary) return 'ready';
-  if (commentaryErrors.has(id)) return 'error';
+function commentaryKey(id, lang = 'zh') {
+  return `${id}:${normalizeLang(lang) || 'zh'}`;
+}
+
+function getCommentaryForLang(data, lang = 'zh') {
+  const norm = normalizeLang(lang) || 'zh';
+  const byLang = data?.commentaryByLang;
+  if (byLang && typeof byLang === 'object' && byLang[norm]) return byLang[norm];
+  const legacy = data?.commentary;
+  if (!legacy) return null;
+  if (norm === 'zh') return (!legacy.lang || legacy.lang === 'zh') ? legacy : null;
+  return legacy.lang === 'en' ? legacy : null;
+}
+
+function getCommentaryStatus(id, data, lang = 'zh') {
+  const norm = normalizeLang(lang) || 'zh';
+  const key = commentaryKey(id, norm);
+  if (commentaryInFlight.has(key)) return 'pending';
+  if (commentaryErrors.has(key)) return 'error';
+  if (getCommentaryForLang(data, norm)) return 'ready';
   return 'idle';
 }
 
-function getCommentaryState(id, data) {
-  const status = getCommentaryStatus(id, data);
+function getCommentaryState(id, data, lang = 'zh') {
+  const norm = normalizeLang(lang) || 'zh';
+  const key = commentaryKey(id, norm);
+  const status = getCommentaryStatus(id, data, norm);
   return {
     enabled: isCommentaryEnabled(),
     status,
-    error: status === 'error' ? (commentaryErrors.get(id)?.message || COMMENTARY_ERROR) : null,
+    error: status === 'error' ? (commentaryErrors.get(key)?.message || t(norm, 'commentary_failed')) : null,
   };
 }
 
 function invalidateCommentary(id) {
-  commentaryGen.set(id, (commentaryGen.get(id) || 0) + 1);
-  commentaryInFlight.delete(id);
-  commentaryErrors.delete(id);
+  for (const l of ['zh', 'en']) {
+    const key = commentaryKey(id, l);
+    commentaryGen.set(key, (commentaryGen.get(key) || 0) + 1);
+    commentaryInFlight.delete(key);
+    commentaryErrors.delete(key);
+  }
+  maybeCompleteDrain();
 }
 
-function startBackgroundCommentary(id, { force = false } = {}) {
+function startBackgroundCommentary(id, { force = false, lang = 'zh' } = {}) {
+  const norm = normalizeLang(lang) || 'zh';
   if (!isCommentaryEnabled() || !isValidGameId(id)) return null;
   const found = store.getGame(id);
   if (!found) return null;
-  const pending = commentaryInFlight.get(id);
+  const key = commentaryKey(id, norm);
+  const pending = commentaryInFlight.get(key);
   if (!force && pending) return pending.promise;
-  if (!force && found.data?.commentary) return null;
+  if (!force && getCommentaryForLang(found.data, norm)) return null;
 
-  const token = (commentaryGen.get(id) || 0) + 1;
-  commentaryGen.set(id, token);
-  commentaryErrors.delete(id);
+  const token = (commentaryGen.get(key) || 0) + 1;
+  commentaryGen.set(key, token);
+  commentaryErrors.delete(key);
   const promise = Promise.resolve()
-    .then(() => generateGameCommentary(found.data))
+    .then(() => generateGameCommentary(found.data, { lang: norm }))
     .then((commentary) => {
-      if (commentaryGen.get(id) !== token) return null;
-      const saved = store.saveGameCommentary(id, commentary);
+      if (commentaryGen.get(key) !== token) return null;
+      const saved = store.saveGameCommentary(id, commentary, norm);
       if (!saved) {
-        const err = new Error('对局不存在或已过期');
+        const err = new Error(t(norm, 'game_missing_expired'));
         err.status = 404;
+        err.i18nKey = 'game_missing_expired';
         throw err;
       }
-      commentaryErrors.delete(id);
+      commentaryErrors.delete(key);
       return saved;
     })
     .catch((err) => {
-      if (commentaryGen.get(id) === token) {
-        commentaryErrors.set(id, { message: COMMENTARY_ERROR, failedAt: Date.now() });
+      if (commentaryGen.get(key) === token) {
+        commentaryErrors.set(key, { message: t(norm, 'commentary_failed'), failedAt: Date.now() });
         if (commentaryErrors.size > MAX_COMMENTARY_ERRORS) {
           commentaryErrors.delete(commentaryErrors.keys().next().value);
         }
-        console.warn(`[commentary ${id}] Failed:`, err.message);
+        console.warn(`[commentary ${key}] Failed:`, err.message);
       }
       throw err;
     })
     .finally(() => {
-      if (commentaryInFlight.get(id)?.token === token) commentaryInFlight.delete(id);
+      if (commentaryInFlight.get(key)?.token === token) commentaryInFlight.delete(key);
+      maybeCompleteDrain();
     });
-  commentaryInFlight.set(id, { promise, token, startedAt: Date.now() });
+  commentaryInFlight.set(key, { promise, token, startedAt: Date.now() });
   return promise;
 }
 
@@ -232,7 +292,7 @@ function checkCommentaryRateLimit(ip) {
   return checkIpRateLimit(commentarySubmissions, ip, MAX_COMMENTARY_PER_WINDOW);
 }
 
-function verifyPasscode(req, bodyPasscode, scope = 'analyze') {
+function verifyPasscode(req, bodyPasscode, scope = 'analyze', lang = 'zh') {
   const adminOnly = scope === 'admin';
   if (adminOnly && !ADMIN_DIGEST) {
     return { ok: true, rememberPasscode: false };
@@ -242,19 +302,19 @@ function verifyPasscode(req, bodyPasscode, scope = 'analyze') {
   }
   const ip = scope + ':' + getClientIp(req);
   if (isRateLimited(ip)) {
-    return { ok: false, status: 429, error: '口令错误次数过多，请 10 分钟后再试' };
+    return { ok: false, status: 429, error: t(lang, 'auth_rate_limited') };
   }
   const headerCode = typeof req.headers['x-passcode'] === 'string' ? req.headers['x-passcode'] : '';
   const candidate = (typeof bodyPasscode === 'string' ? bodyPasscode : headerCode).trim();
   if (!candidate) {
-    return { ok: false, status: 401, error: '请输入口令' };
+    return { ok: false, status: 401, error: t(lang, 'passcode_required') };
   }
   const digest = sha256(candidate);
   const adminMatch = ADMIN_DIGEST && crypto.timingSafeEqual(digest, ADMIN_DIGEST);
   const analyzeMatch = !adminOnly && ANALYZE_DIGEST && crypto.timingSafeEqual(digest, ANALYZE_DIGEST);
   if (!adminMatch && !analyzeMatch) {
     recordAuthFailure(ip);
-    return { ok: false, status: 401, error: '口令不正确' };
+    return { ok: false, status: 401, error: t(lang, 'passcode_invalid') };
   }
   clearAuthFailures(ip);
   return { ok: true, rememberPasscode: Boolean(analyzeMatch && (process.env.ADMIN_PASSCODE === undefined || !adminMatch)) };
@@ -264,6 +324,19 @@ function verifyPasscode(req, bodyPasscode, scope = 'analyze') {
 const jobs = new Map();
 const jobQueue = [];
 let activeJobId = null;
+
+// Soft graceful shutdown state
+let isDraining = false;
+let drainPromise = null;
+let drainCheck = null;
+
+function hasPendingWork() {
+  return Boolean(activeJobId) || jobQueue.length > 0 || commentaryInFlight.size > 0;
+}
+
+function maybeCompleteDrain() {
+  if (isDraining && drainCheck && !hasPendingWork()) drainCheck();
+}
 
 function publicJobView(job) {
   const pos = activeJobId === job.id ? 0 : (jobQueue.indexOf(job.id) + 1);
@@ -292,7 +365,6 @@ function writeJobEvent(res, data) {
   try {
     if (res.write(data)) return;
   } catch {}
-  // Drop stalled or broken streams. Clients can read the latest state by polling.
   res.destroy();
 }
 
@@ -312,7 +384,6 @@ function scheduleJobs() {
     return;
   }
 
-  // Notify remaining queued jobs of updated positions
   for (const qid of jobQueue) {
     const qj = jobs.get(qid);
     if (qj) broadcastJobEvent(qj, 'progress', publicJobView(qj));
@@ -333,23 +404,38 @@ function scheduleJobs() {
   })
     .then((analysisData) => {
       const saveUpgrade = (id) => {
-        // Keep the previous commentary visible while the deeper analysis gets its own.
-        const previous = isCommentaryEnabled() && store.getGame(id)?.data?.commentary;
-        return store.saveGame(previous ? { ...analysisData, commentary: previous } : analysisData, {
+        const prevData = isCommentaryEnabled() ? store.getGame(id)?.data : null;
+        const nextData = { ...analysisData };
+        if (prevData?.commentary) nextData.commentary = prevData.commentary;
+        if (prevData?.commentaryByLang && typeof prevData.commentaryByLang === 'object') {
+          nextData.commentaryByLang = prevData.commentaryByLang;
+        }
+        return store.saveGame(nextData, {
           archived: true,
           replaceId: id,
           source: 'web-upload',
         });
       };
       let saved;
-      if (job.upgradeGameId && store.getGameMeta(job.upgradeGameId)) {
-        saved = saveUpgrade(job.upgradeGameId);
-      } else if (job.saveToArchive) {
-        const existing = job.fingerprint ? store.findArchivedByFingerprint(job.fingerprint) : null;
-        if (existing && (existing.depth || 0) >= job.depth) {
-          saved = existing;
-        } else if (existing) {
-          saved = saveUpgrade(existing.id);
+      if (job.saveToArchive) {
+        const liveExisting = job.fingerprint ? store.findArchivedByFingerprint(job.fingerprint) : null;
+        if (liveExisting && (liveExisting.depth || 0) >= job.depth) {
+          saved = { ...liveExisting, upgraded: false, reused: true };
+        } else if (liveExisting) {
+          saved = saveUpgrade(liveExisting.id);
+        } else if (job.upgradeGameId) {
+          const targetMeta = store.getGameMeta(job.upgradeGameId);
+          if (targetMeta && (targetMeta.depth || 0) >= job.depth) {
+            saved = { ...targetMeta, upgraded: false, reused: true };
+          } else if (targetMeta) {
+            saved = saveUpgrade(job.upgradeGameId);
+          } else {
+            saved = store.saveGame(analysisData, {
+              archived: true,
+              category: job.category,
+              source: 'web-upload',
+            });
+          }
         } else {
           saved = store.saveGame(analysisData, {
             archived: true,
@@ -371,12 +457,14 @@ function scheduleJobs() {
       job.finishedAt = Date.now();
       broadcastJobEvent(job, 'done', publicJobView(job));
       closeJobListeners(job);
-      launchBackgroundCommentary(saved.id, { force: Boolean(saved.upgraded) });
+      if (!saved.reused) {
+        launchBackgroundCommentary(saved.id, { force: Boolean(saved.upgraded), lang: job.lang || 'zh' });
+      }
     })
     .catch((err) => {
       console.error(`[job ${job.id}] Failed:`, err.message);
       job.status = 'error';
-      job.error = err && err.message ? err.message : '分析失败';
+      job.error = err ? translateError(err, job.lang || 'zh') : t(job.lang || 'zh', 'analyze_failed');
       job.updatedAt = new Date().toISOString();
       job.finishedAt = Date.now();
       broadcastJobEvent(job, 'job_error', publicJobView(job));
@@ -384,8 +472,12 @@ function scheduleJobs() {
     })
     .finally(() => {
       activeJobId = null;
-      job.pgn = null; // drop raw PGN from RAM once done
-      setTimeout(scheduleJobs, 10);
+      job.pgn = null;
+      if (jobQueue.length > 0) {
+        setTimeout(scheduleJobs, 10);
+      } else {
+        maybeCompleteDrain();
+      }
     });
 }
 
@@ -398,7 +490,6 @@ function cleanupOldJobs() {
   }
 }
 
-// Helpers
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -420,8 +511,6 @@ function rejectOversizedBody(req, res, error) {
   res.write(body);
   if (req.readableEnded) return res.end();
 
-  // Flush the full response, then give in-flight upload bytes time to drain.
-  // Closing immediately can reset the socket before the client reads the 413.
   const close = () => res.end();
   const deadline = setTimeout(close, 1000);
   req.once('end', close);
@@ -432,11 +521,11 @@ function rejectOversizedBody(req, res, error) {
   req.resume();
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, lang = 'zh') {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
-    const tooLarge = () => Object.assign(new Error('请求体过大（上限 512 KB）'), { status: 413 });
+    const tooLarge = () => Object.assign(new Error(t(lang, 'body_too_large')), { status: 413, i18nKey: 'body_too_large' });
     req.on('error', reject);
     if (Number(req.headers['content-length']) > MAX_BODY_BYTES) {
       return reject(tooLarge());
@@ -461,7 +550,7 @@ function readJsonBody(req) {
         if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Expected object');
         resolve(body);
       } catch (e) {
-        reject(Object.assign(new Error('请求体必须为 JSON 对象'), { status: 400 }));
+        reject(Object.assign(new Error(t(lang, 'body_must_be_json')), { status: 400, i18nKey: 'body_must_be_json' }));
       }
     });
   });
@@ -507,24 +596,36 @@ function serveFile(res, filePath, cacheControl, contentTypeOverride, extraHeader
   });
 }
 
-function servePage(res, name) {
+function servePage(res, name, lang = 'zh') {
   const file = resolveStaticFile(PUBLIC_DIR, path.join(PUBLIC_DIR, name));
-  if (!file) return renderNotFoundPage(res, '页面不存在。');
-  const html = renderStaticPage(file);
+  if (!file) return renderNotFoundPage(res, t(lang, 'page_not_found'), lang);
+  const html = renderStaticPage(file, lang);
   res.writeHead(200, {
     'Content-Type': MIME_TYPES['.html'],
     'Cache-Control': 'no-cache',
+    'Vary': 'Accept-Language, Cookie',
     'Content-Security-Policy': pageCsp(),
   });
   return res.end(html);
 }
 
-function renderNotFoundPage(res, msg) {
-  res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': pageCsp() });
-  res.end(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>未找到 · 国际象棋复盘</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>body{background:#231912;color:#f2e6d2;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:20px;text-align:center}a{color:#e2a45c;text-decoration:none;border:1px solid #4c3a28;padding:10px 18px;border-radius:10px;display:inline-block;margin:8px 6px}</style></head><body><main><h1>404 · 未找到</h1><p>${String(msg || '该对局可能已过期或被删除。')}</p><a href="/">返回在线分析</a><a href="/archive">打开历史档案</a></main></body></html>`);
+function escapeNotFoundHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-// Initialize store & periodic maintenance
+function renderNotFoundPage(res, msg, lang = 'zh') {
+  const norm = normalizeLang(lang) || 'zh';
+  const htmlLang = norm === 'en' ? 'en' : 'zh-CN';
+  const bodyMsg = escapeNotFoundHtml(msg || t(norm, 'not_found_default_msg'));
+  res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': pageCsp() });
+  res.end(`<!doctype html><html lang="${htmlLang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeNotFoundHtml(t(norm, 'not_found_title'))}</title><link rel="icon" href="/favicon.svg" type="image/svg+xml"><style>body{background:#231912;color:#f2e6d2;font-family:system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:20px;text-align:center}a{color:#e2a45c;text-decoration:none;border:1px solid #4c3a28;padding:10px 18px;border-radius:10px;display:inline-block;margin:8px 6px}</style></head><body><main><h1>${escapeNotFoundHtml(t(norm, 'not_found_heading'))}</h1><p>${bodyMsg}</p><a href="/">${escapeNotFoundHtml(t(norm, 'not_found_back_home'))}</a><a href="/archive">${escapeNotFoundHtml(t(norm, 'not_found_open_archive'))}</a></main></body></html>`);
+}
+
 try { store.initStore(); } catch (err) { console.error('[store] Startup failed:', err.message); }
 function maintainStore() {
   try { store.cleanupExpiredTempGames(); } catch (err) { console.error('[store] Maintenance failed:', err.message); }
@@ -535,8 +636,9 @@ function maintainStore() {
     if (now - failedAt > JOB_TTL_MS) commentaryErrors.delete(id);
   }
   try {
-    for (const id of commentaryGen.keys()) {
-      if (!commentaryInFlight.has(id) && !store.getGameMeta(id)) commentaryGen.delete(id);
+    for (const key of commentaryGen.keys()) {
+      const id = key.split(':')[0];
+      if (!commentaryInFlight.has(key) && !store.getGameMeta(id)) commentaryGen.delete(key);
     }
   } catch (err) {
     console.warn('[commentary] Maintenance failed:', err.message);
@@ -545,15 +647,16 @@ function maintainStore() {
 maintainStore();
 setInterval(maintainStore, 60 * 60 * 1000).unref();
 
-// Lazy-loaded vendor buffers
 let chessBundleBuf = null;
 
 const server = http.createServer(async (req, res) => {
   let pathname = '';
+  let reqLang = resolveLang(req);
   const method = req.method || 'GET';
 
   try {
     const url = new URL(req.url || '/', 'http://localhost');
+    reqLang = resolveLang(req, url.searchParams.get('lang'));
     pathname = decodeURIComponent(url.pathname);
     const assetCache = url.searchParams.get('v') === assetVersion ?
       'public, max-age=31536000, immutable' : 'no-cache';
@@ -566,13 +669,15 @@ const server = http.createServer(async (req, res) => {
           games: store.countArchivedGames(),
           activeJob: Boolean(activeJobId),
           queueLength: jobQueue.length,
+          activeCommentary: commentaryInFlight.size,
+          draining: isDraining,
           authConfigured: Boolean(ANALYZE_DIGEST || ADMIN_DIGEST),
           auth: PASSCODE_AUTH,
           commentaryEnabled: isCommentaryEnabled(),
         });
       } catch (err) {
         console.error('[store] Health check failed:', err.message);
-        return sendJson(res, 503, { ok: false, error: '对局存储不可用' });
+        return sendJson(res, 503, { ok: false, error: t(reqLang, 'storage_unavailable') });
       }
     }
 
@@ -614,21 +719,30 @@ const server = http.createServer(async (req, res) => {
 
     // Pages
     if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      return servePage(res, 'index.html');
+      return servePage(res, 'index.html', reqLang);
     }
     if (method === 'GET' && ['/archive', '/archive/', '/archive.html'].includes(pathname)) {
-      return servePage(res, 'archive.html');
+      return servePage(res, 'archive.html', reqLang);
     }
     const gamePageMatch = pathname.match(/^\/game\/([a-zA-Z0-9_-]+)$/);
     if (method === 'GET' && gamePageMatch) {
       const id = gamePageMatch[1];
       const found = store.getGame(id);
-      if (!found) return renderNotFoundPage(res, '未找到该复盘对局，可能已过期或已被删除。');
+      if (!found) return renderNotFoundPage(res, t(reqLang, 'game_not_found_review'), reqLang);
       const nonce = crypto.randomBytes(16).toString('base64');
-      const html = renderWebReviewPage(found.meta, found.data, nonce, PASSCODE_AUTH, getCommentaryState(id, found.data));
+      const statusByLang = {
+        zh: getCommentaryState(id, found.data, 'zh'),
+        en: getCommentaryState(id, found.data, 'en'),
+      };
+      const commentaryState = {
+        ...statusByLang[reqLang],
+        statusByLang,
+      };
+      const html = renderWebReviewPage(found.meta, found.data, nonce, PASSCODE_AUTH, commentaryState, reqLang);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
+        'Vary': 'Accept-Language, Cookie',
         'Content-Security-Policy': pageCsp(nonce),
       });
       return res.end(html);
@@ -644,87 +758,100 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && dlMatch) {
       const id = dlMatch[1];
       const found = store.getGame(id);
-      if (!found) return sendJson(res, 404, { error: '未找到该对局' });
-      const html = renderOfflineReviewPage(found.data);
+      if (!found) return sendJson(res, 404, { error: t(reqLang, 'game_not_found') });
+      const html = renderOfflineReviewPage(found.data, reqLang);
       const fname = buildDownloadFilename(found.meta);
-      const asciiFallback = `${found.meta.date || 'game'}-${id}.html`.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const encodedName = encodeURIComponent(fname);
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
-        'Content-Disposition': `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(fname)}`,
+        'Content-Disposition': `attachment; filename="review.html"; filename*=UTF-8''${encodedName}`,
         'Cache-Control': 'no-store',
+        'Vary': 'Accept-Language, Cookie',
       });
       return res.end(html);
     }
 
     // Passcode verify endpoint
     if (method === 'POST' && pathname === '/api/auth/verify') {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, reqLang);
+      const lang = resolveLang(req, body.lang ?? url.searchParams.get('lang'));
       if (body.scope !== undefined && body.scope !== 'admin' && body.scope !== 'analyze') {
-        return sendJson(res, 400, { error: '无效的口令验证范围' });
+        return sendJson(res, 400, { error: t(lang, 'invalid_auth_scope') });
       }
-      const auth = verifyPasscode(req, body.passcode, body.scope);
+      const auth = verifyPasscode(req, body.passcode, body.scope, lang);
       if (!auth.ok) return sendJson(res, auth.status, { ok: false, error: auth.error });
       return sendJson(res, 200, { ok: true });
     }
 
-    // Analyze PGN endpoint (passcode optional depending on server env)
+    // Analyze PGN endpoint
     if (method === 'POST' && pathname === '/api/analyze') {
-      const body = await readJsonBody(req);
-      const auth = verifyPasscode(req, body.passcode);
+      const body = await readJsonBody(req, reqLang);
+      const lang = resolveLang(req, body.lang ?? url.searchParams.get('lang'));
+      if (isDraining) {
+        logAnalyzeAccess(req, { lang, outcome: 'draining' });
+        return sendJson(res, 503, { error: t(lang, 'server_draining') }, { 'Retry-After': '5' });
+      }
+      const auth = verifyPasscode(req, body.passcode, 'analyze', lang);
       if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
       if (!PASSCODE_AUTH.analyzeRequired && !checkAnalyzeRateLimit(getClientIp(req))) {
-        return sendJson(res, 429, { error: '提交过于频繁，请稍后再试' });
+        logAnalyzeAccess(req, { lang, outcome: 'rate_limited' });
+        return sendJson(res, 429, { error: t(lang, 'analyze_rate_limited') });
       }
 
       const pgn = typeof body.pgn === 'string' ? body.pgn.trim() : '';
-      if (!pgn) return sendJson(res, 400, { error: '请粘贴 PGN 棋谱或上传 .pgn 文件' });
+      if (!pgn) {
+        logAnalyzeAccess(req, { lang, outcome: 'invalid_pgn' });
+        return sendJson(res, 400, { error: t(lang, 'pgn_required') });
+      }
       if (Buffer.byteLength(pgn, 'utf8') > MAX_PGN_BYTES) {
-        return sendJson(res, 413, { error: 'PGN 内容过大（上限 256 KB）' });
+        return sendJson(res, 413, { error: t(lang, 'pgn_too_large') });
       }
 
-      if (jobQueue.length >= MAX_QUEUE_SIZE) {
-        return sendJson(res, 429, { error: '当前排队任务已满，请稍后再试' });
-      }
-
-      // Validate PGN synchronously before queuing so user gets instant feedback
       const { parsePgn } = require('./analyzer');
       let parsed;
       try {
         parsed = parsePgn(pgn);
       } catch (e) {
-        return sendJson(res, 400, { error: e.message || 'PGN 解析失败' });
+        logAnalyzeAccess(req, { lang, outcome: 'invalid_pgn' });
+        return sendJson(res, 400, { error: e ? translateError(e, lang) : t(lang, 'pgn_parse_failed') });
       }
 
-      const depth = ALLOWED_DEPTHS.has(Number(body.depth)) ? Number(body.depth) : 18;
+      const requestedDepth = Number(body.depth);
+      const depth = ALLOWED_DEPTHS.has(requestedDepth) ? requestedDepth : STANDARD_DEPTH;
       const saveToArchive = body.saveToArchive !== false;
-      const category = typeof body.category === 'string' ? body.category : 'auto';
+      const category = typeof body.category === 'string' && VALID_CATEGORY_IDS.has(body.category)
+        ? body.category
+        : 'auto';
+      const whiteName = String(parsed.headers.White || '白方').trim();
+      const blackName = String(parsed.headers.Black || '黑方').trim();
+      const players = `${whiteName} vs ${blackName}`;
       const fingerprint = computeGameFingerprint({
-        white: String(parsed.headers.White || '白方').trim(),
-        black: String(parsed.headers.Black || '黑方').trim(),
+        white: whiteName,
+        black: blackName,
         startFen: parsed.startFen,
         moves: parsed.plies,
       });
 
-      // Deduplicate against already-archived games
       const existing = store.findArchivedByFingerprint(fingerprint);
       if (existing && (existing.depth || 0) >= depth) {
+        logAnalyzeAccess(req, { lang, outcome: 'reused', gameId: existing.id, players });
         return sendJson(res, 200, {
           duplicate: true,
           reused: true,
           gameId: existing.id,
           existingDepth: existing.depth,
           rememberPasscode: auth.rememberPasscode,
-          message: `档案中已存在相同对局（深度 d${existing.depth}），直接为你打开`,
+          message: t(lang, 'duplicate_reused', { depth: existing.depth }),
         });
       }
       const upgradeGameId = (existing && saveToArchive && (existing.depth || 0) < depth) ? existing.id : null;
 
-      // Join identical in-flight or queued analysis job
       for (const active of jobs.values()) {
         if ((active.status === 'queued' || active.status === 'running') &&
             active.fingerprint === fingerprint &&
             active.depth >= depth &&
             (!saveToArchive || active.saveToArchive)) {
+          logAnalyzeAccess(req, { lang, outcome: 'joined', jobId: active.id, players });
           return sendJson(res, 202, {
             jobId: active.id,
             status: active.status,
@@ -735,11 +862,17 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      if (jobQueue.length >= MAX_QUEUE_SIZE) {
+        logAnalyzeAccess(req, { lang, outcome: 'queue_full', players });
+        return sendJson(res, 429, { error: t(lang, 'queue_full') });
+      }
+
       const jobId = 'j-' + crypto.randomBytes(6).toString('hex');
       const nowIso = new Date().toISOString();
       const job = {
         id: jobId,
         status: 'queued',
+        lang,
         pgn,
         fingerprint,
         upgradeGameId,
@@ -756,6 +889,7 @@ const server = http.createServer(async (req, res) => {
       };
       jobs.set(jobId, job);
       jobQueue.push(jobId);
+      logAnalyzeAccess(req, { lang, outcome: 'queued', jobId: job.id, saveToArchive, players });
       scheduleJobs();
 
       return sendJson(res, 202, {
@@ -770,7 +904,7 @@ const server = http.createServer(async (req, res) => {
     const jobMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_-]+)$/);
     if (method === 'GET' && jobMatch) {
       const job = jobs.get(jobMatch[1]);
-      if (!job) return sendJson(res, 404, { error: '任务不存在或已过期' });
+      if (!job) return sendJson(res, 404, { error: t(reqLang, 'job_missing') });
       return sendJson(res, 200, publicJobView(job));
     }
 
@@ -778,9 +912,9 @@ const server = http.createServer(async (req, res) => {
     const sseMatch = pathname.match(/^\/api\/jobs\/([a-zA-Z0-9_-]+)\/stream$/);
     if (method === 'GET' && sseMatch) {
       const job = jobs.get(sseMatch[1]);
-      if (!job) return sendJson(res, 404, { error: '任务不存在或已过期' });
+      if (!job) return sendJson(res, 404, { error: t(reqLang, 'job_missing') });
       if (job.listeners.size >= MAX_JOB_LISTENERS) {
-        return sendJson(res, 429, { error: '任务进度连接已满' });
+        return sendJson(res, 429, { error: t(reqLang, 'job_listeners_full') });
       }
 
       res.writeHead(200, {
@@ -811,22 +945,31 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Promote temp game to archive (passcode required)
+    // Promote temp game to archive
     const archiveMatch = pathname.match(/^\/api\/games\/([a-zA-Z0-9_-]+)\/archive$/);
     if (method === 'POST' && archiveMatch) {
-      const body = await readJsonBody(req);
-      const auth = verifyPasscode(req, body.passcode);
+      const body = await readJsonBody(req, reqLang);
+      const lang = resolveLang(req, body.lang ?? url.searchParams.get('lang'));
+      if (isDraining) {
+        return sendJson(res, 503, { error: t(lang, 'server_draining') }, { 'Retry-After': '5' });
+      }
+      const auth = verifyPasscode(req, body.passcode, 'analyze', lang);
       if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
       const id = archiveMatch[1];
-      if (!isValidGameId(id)) return sendJson(res, 400, { error: '无效的对局 ID' });
-      const result = store.promoteTempGame(id, body.category);
-      if (!result) return sendJson(res, 404, { error: '未找到该对局' });
+      if (!isValidGameId(id)) return sendJson(res, 400, { error: t(lang, 'invalid_game_id') });
+      const requestedCategory = typeof body.category === 'string' && VALID_CATEGORY_IDS.has(body.category)
+        ? body.category
+        : undefined;
+      const result = store.promoteTempGame(id, requestedCategory);
+      if (!result) return sendJson(res, 404, { error: t(lang, 'game_not_found') });
       if (result.upgraded) {
         const targetId = result.game.id;
-        if (store.getGame(targetId)?.data?.commentary) {
+        const targetData = store.getGame(targetId)?.data;
+        const hasOwnFreshCommentary = !result.inheritedCommentary && Boolean(targetData?.commentary || (targetData?.commentaryByLang && Object.keys(targetData.commentaryByLang).length));
+        if (hasOwnFreshCommentary) {
           invalidateCommentary(targetId);
         } else if (isCommentaryEnabled()) {
-          launchBackgroundCommentary(targetId, { force: true });
+          launchBackgroundCommentary(targetId, { force: true, lang });
         }
       }
       return sendJson(res, 200, {
@@ -837,87 +980,103 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // Bilingual AI commentary API
     const commentaryMatch = pathname.match(/^\/api\/games\/(.*)\/commentary$/);
     if ((method === 'GET' || method === 'POST') && commentaryMatch) {
+      const body = method === 'POST' ? await readJsonBody(req, reqLang) : null;
+      const lang = resolveLang(req, method === 'POST' ? (body.lang ?? url.searchParams.get('lang')) : url.searchParams.get('lang'));
       if (method === 'POST' && !isCommentaryEnabled()) {
-        return sendJson(res, 503, { error: '服务器尚未配置点评 API' });
+        return sendJson(res, 503, { error: t(lang, 'commentary_unconfigured') });
       }
       const id = commentaryMatch[1];
-      if (!isValidGameId(id)) return sendJson(res, 400, { error: '无效的对局 ID' });
-      const body = method === 'POST' ? await readJsonBody(req) : null;
+      if (!isValidGameId(id)) return sendJson(res, 400, { error: t(lang, 'invalid_game_id') });
       const found = store.getGame(id);
-      if (!found) return sendJson(res, 404, { error: '未找到该对局' });
+      if (!found) return sendJson(res, 404, { error: t(lang, 'game_not_found') });
       if (method === 'GET') {
         return sendJson(res, 200, {
           ok: true,
-          ...getCommentaryState(id, found.data),
-          commentary: found.data?.commentary || null,
+          ...getCommentaryState(id, found.data, lang),
+          commentary: getCommentaryForLang(found.data, lang),
         });
       }
       const force = Boolean(body.force);
-      let pending = commentaryInFlight.get(id)?.promise;
-      if (!force && !pending && found.data?.commentary) {
-        return sendJson(res, 200, { ok: true, cached: true, commentary: found.data.commentary });
+      const key = commentaryKey(id, lang);
+      const hasError = commentaryErrors.has(key);
+      let pending = commentaryInFlight.get(key)?.promise;
+      const existingForLang = getCommentaryForLang(found.data, lang);
+      if (!force && !hasError && !pending && existingForLang) {
+        return sendJson(res, 200, { ok: true, cached: true, commentary: existingForLang });
       }
       try {
-        if (force || !pending) {
-          if (!checkCommentaryRateLimit(getClientIp(req))) {
-            return sendJson(res, 429, { error: '点评生成过于频繁，请稍后再试' });
+        if (force || hasError || !pending) {
+          if (isDraining) {
+            return sendJson(res, 503, { error: t(lang, 'server_draining') }, { 'Retry-After': '5' });
           }
-          pending = startBackgroundCommentary(id, { force });
+          if (!checkCommentaryRateLimit(getClientIp(req))) {
+            return sendJson(res, 429, { error: t(lang, 'commentary_rate_limited') });
+          }
+          pending = startBackgroundCommentary(id, { force: force || hasError, lang });
         }
         for (let attempt = 0; pending && attempt < 5; attempt++) {
           const commentary = await pending;
           if (commentary) return sendJson(res, 200, { ok: true, cached: false, commentary });
-          pending = commentaryInFlight.get(id)?.promise;
+          pending = commentaryInFlight.get(key)?.promise;
         }
         const latest = store.getGame(id);
-        if (!latest) return sendJson(res, 404, { error: '未找到该对局' });
-        if (latest.data?.commentary) {
-          return sendJson(res, 200, { ok: true, cached: false, commentary: latest.data.commentary });
+        if (!latest) return sendJson(res, 404, { error: t(lang, 'game_not_found') });
+        const latestForLang = getCommentaryForLang(latest.data, lang);
+        if (latestForLang) {
+          return sendJson(res, 200, { ok: true, cached: false, commentary: latestForLang });
         }
       } catch (err) {
-        if (err && err.status === 404) return sendJson(res, 404, { error: err.message });
+        if (err && err.status === 404) return sendJson(res, 404, { error: translateError(err, lang) });
       }
-      return sendJson(res, 502, { error: COMMENTARY_ERROR });
+      return sendJson(res, 502, { error: t(lang, 'commentary_failed') });
     }
 
-    // Update category or delete game (passcode required)
+    // Update category or delete game (admin passcode required when configured)
     const mutateGameMatch = pathname.match(/^\/api\/games\/([a-zA-Z0-9_-]+)$/);
     if (mutateGameMatch && method === 'PATCH') {
-      const body = await readJsonBody(req);
-      const auth = verifyPasscode(req, body.passcode, 'admin');
+      const body = await readJsonBody(req, reqLang);
+      const lang = resolveLang(req, body.lang ?? url.searchParams.get('lang'));
+      if (isDraining) {
+        return sendJson(res, 503, { error: t(lang, 'server_draining') }, { 'Retry-After': '5' });
+      }
+      const auth = verifyPasscode(req, body.passcode, 'admin', lang);
       if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
       const id = mutateGameMatch[1];
-      if (!isValidGameId(id) || !VALID_CATEGORY_IDS.has(body.category)) {
-        return sendJson(res, 400, { error: '无效的对局 ID 或目录分类' });
+      if (!isValidGameId(id)) return sendJson(res, 400, { error: t(lang, 'invalid_game_id') });
+      if (!VALID_CATEGORY_IDS.has(body.category)) {
+        return sendJson(res, 400, { error: t(lang, 'invalid_category') });
       }
       const updated = store.updateGameCategory(id, body.category);
-      if (!updated) return sendJson(res, 404, { error: '未找到该对局' });
+      if (!updated) return sendJson(res, 404, { error: t(lang, 'game_not_found') });
       return sendJson(res, 200, { ok: true, game: updated });
     }
     if (mutateGameMatch && method === 'DELETE') {
-      const body = await readJsonBody(req);
-      const auth = verifyPasscode(req, body.passcode, 'admin');
+      const body = await readJsonBody(req, reqLang);
+      const lang = resolveLang(req, body.lang ?? url.searchParams.get('lang'));
+      if (isDraining) {
+        return sendJson(res, 503, { error: t(lang, 'server_draining') }, { 'Retry-After': '5' });
+      }
+      const auth = verifyPasscode(req, body.passcode, 'admin', lang);
       if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
       const id = mutateGameMatch[1];
-      if (!isValidGameId(id)) return sendJson(res, 400, { error: '无效的对局 ID' });
+      if (!isValidGameId(id)) return sendJson(res, 400, { error: t(lang, 'invalid_game_id') });
       const removed = store.deleteGame(id);
-      if (!removed) return sendJson(res, 404, { error: '未找到该对局' });
+      if (!removed) return sendJson(res, 404, { error: t(lang, 'game_not_found') });
       invalidateCommentary(id);
       return sendJson(res, 200, { ok: true });
     }
 
-    // Shared pieces & sounds assets served from repo root
+    // Shared piece and sound assets (from root folders)
     if (method === 'GET' && pathname.startsWith('/assets/pieces/')) {
       const file = pathname.slice('/assets/pieces/'.length);
-      const resolved = resolveStaticFile(PIECES_DIR, path.resolve(PIECES_DIR, file));
-      if (resolved) return serveFile(res, resolved, assetCache);
+      return serveFile(res, resolveStaticFile(PIECES_DIR, path.resolve(PIECES_DIR, file)), assetCache);
     }
     if (method === 'GET' && pathname.startsWith('/assets/sounds/')) {
       const file = pathname.slice('/assets/sounds/'.length);
-      const resolved = resolveStaticFile(SOUNDS_DIR, path.resolve(SOUNDS_DIR, file));
-      if (resolved) return serveFile(res, resolved, assetCache);
+      return serveFile(res, resolveStaticFile(SOUNDS_DIR, path.resolve(SOUNDS_DIR, file)), assetCache);
     }
 
     // Static assets under public/
@@ -928,16 +1087,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname.startsWith('/api/')) {
-      return sendJson(res, 404, { error: 'API 接口不存在' });
+      return sendJson(res, 404, { error: t(reqLang, 'api_not_found') });
     }
-    return renderNotFoundPage(res, '页面不存在。');
+    return renderNotFoundPage(res, t(reqLang, 'page_not_found'), reqLang);
   } catch (err) {
     const status = err.status || (err instanceof URIError || err.code === 'ERR_INVALID_URL' ? 400 : 500);
     if (status === 500) console.error(`[${method} ${pathname}]`, err);
     if (!res.headersSent) {
-      if (status === 413) return rejectOversizedBody(req, res, err.message);
+      const localized = status === 500 ? t(reqLang, 'internal_error') : translateError(err, reqLang);
+      if (status === 413) return rejectOversizedBody(req, res, localized);
       if (pathname.startsWith('/api/')) {
-        sendJson(res, status, { error: status === 500 ? '服务器内部错误' : err.message });
+        sendJson(res, status, { error: localized });
       } else {
         res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end(status === 400 ? 'Bad Request' : 'Internal Server Error');
@@ -946,7 +1106,78 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`[chess-review] Listening on http://${HOST}:${server.address().port}`);
-  console.log(`[chess-review] Data dir: ${store.DATA_DIR} | Auth configured: ${Boolean(ANALYZE_DIGEST || ADMIN_DIGEST)}`);
-});
+function beginGracefulShutdown(signal, { exitProcess = true, timeoutMs = SHUTDOWN_TIMEOUT_MS } = {}) {
+  if (drainPromise) return drainPromise;
+  isDraining = true;
+  console.log(
+    `[chess-review] Received ${signal}, draining ` +
+    `(activeJob=${Boolean(activeJobId)}, queue=${jobQueue.length}, activeCommentary=${commentaryInFlight.size})`
+  );
+
+  drainPromise = new Promise((resolve) => {
+    let finalized = false;
+    let drainTimer = null;
+
+    const finalize = (reason) => {
+      if (finalized) return;
+      finalized = true;
+      drainCheck = null;
+      if (drainTimer) clearTimeout(drainTimer);
+      clearTimeout(forceTimer);
+      console.log(`[chess-review] Shutdown finalizing (${reason})`);
+
+      const finish = () => {
+        if (exitProcess) {
+          process.exit(reason === 'timeout' ? 1 : 0);
+        } else {
+          resolve({ reason });
+        }
+      };
+
+      const closeFallback = setTimeout(() => {
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        finish();
+      }, 2000);
+      closeFallback.unref();
+
+      if (server.listening) {
+        server.close(() => {
+          clearTimeout(closeFallback);
+          finish();
+        });
+        if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+      } else {
+        clearTimeout(closeFallback);
+        finish();
+      }
+    };
+
+    const forceTimer = setTimeout(() => finalize('timeout'), timeoutMs);
+    forceTimer.unref();
+
+    drainCheck = () => {
+      if (drainTimer) clearTimeout(drainTimer);
+      drainTimer = setTimeout(() => {
+        if (!hasPendingWork()) finalize('drained');
+      }, 50);
+      drainTimer.unref();
+    };
+
+    if (!hasPendingWork()) {
+      finalize('idle');
+    }
+  });
+
+  return drainPromise;
+}
+
+if (require.main === module) {
+  server.listen(PORT, HOST, () => {
+    console.log(`[chess-review] Listening on http://${HOST}:${server.address().port}`);
+    console.log(`[chess-review] Data dir: ${store.DATA_DIR} | Auth configured: ${Boolean(ANALYZE_DIGEST || ADMIN_DIGEST)}`);
+  });
+  process.on('SIGTERM', () => beginGracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => beginGracefulShutdown('SIGINT'));
+}
+
+module.exports = { server, beginGracefulShutdown, hasPendingWork };

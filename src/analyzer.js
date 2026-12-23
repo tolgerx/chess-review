@@ -9,13 +9,21 @@ const { Worker } = require('worker_threads');
 const ALIASES_PATH = path.resolve(__dirname, '..', 'aliases.json');
 const WORKER_PATH = path.join(__dirname, 'analyze-worker.js');
 const MAX_PLIES = 400;
+const STANDARD_DEPTH = 18;
 const ALLOWED_DEPTHS = new Set([14, 18, 20]);
-const DEFAULT_WORKERS = Math.max(1, Math.min(8, Number(process.env.WORKERS || Math.min(2, os.cpus().length || 1))));
+const DEFAULT_WORKERS = Math.max(1, Math.min(8, Math.floor(Number(process.env.WORKERS) || Math.min(2, os.cpus().length || 1))));
 const DEFAULT_HASH_MB = Math.max(16, Math.min(256, Number(process.env.SF_HASH_MB || 64)));
 const ENGINE_FLAVOR = process.env.SF_FLAVOR || 'single';
 const SF_BIN = String(process.env.SF_BIN || '').trim();
 const MOVETIME_BY_DEPTH = { 14: 6000, 18: 12000, 20: 25000 };
 const JOB_TIMEOUT_MS = 10 * 60 * 1000;
+
+function i18nError(zhMsg, i18nKey, i18nParams) {
+  const err = new Error(zhMsg);
+  err.i18nKey = i18nKey;
+  if (i18nParams) err.i18nParams = i18nParams;
+  return err;
+}
 
 function movetimeForDepth(depth, overrideMs) {
   const n = Number(overrideMs);
@@ -46,21 +54,52 @@ function positionState(chess) {
 
 function parsePgn(rawPgn) {
   const raw = String(rawPgn || '').replace(/^\uFEFF/, '').trim();
-  if (!raw) throw new Error('PGN 内容不能为空');
+  if (!raw) throw i18nError('PGN 内容不能为空', 'pgn_empty');
 
   // Read only the first game's headers and main line. Comments consume their
   // delimiters before any variation or result is interpreted.
   const headers = Object.create(null);
   const sanMoves = [];
+  const moveClocks = new Map();
   const token = /\s+|[;%][^\r\n]*|\{[^}]*\}|\[([A-Za-z0-9_]+)\s+"((?:\\["\\]|[^"\\])*)"\s*\]|[()]|\$\d+|\d+\.+|[!?]+|[^\s{}[\]();%$!?]+/y;
   let variationDepth = 0;
   let movetextStarted = false;
+  let canAttachClock = false;
   let movetextResult;
+  function parseClockComment(comment) {
+    const m = comment.match(/\[%clk\s+(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)\]/i);
+    if (!m) return null;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    const sec = Number(m[3]);
+    if (!Number.isFinite(h) || !Number.isFinite(min) || !Number.isFinite(sec) || min >= 60 || sec >= 60) return null;
+    const totalTenths = Math.round((h * 3600 + min * 60 + sec) * 10);
+    if (!Number.isSafeInteger(totalTenths) || totalTenths < 0) return null;
+    const clkSec = totalTenths / 10;
+    const wholeSec = Math.floor(totalTenths / 10);
+    const remTenths = totalTenths % 10;
+    const hours = Math.floor(wholeSec / 3600);
+    const mins = Math.floor(wholeSec / 60) % 60;
+    const secs = wholeSec % 60;
+    const hasFrac = clkSec < 60 && remTenths !== 0;
+    const secStr = hasFrac ? `${String(secs).padStart(2, '0')}.${remTenths}` : String(secs).padStart(2, '0');
+    const clk = hours > 0
+      ? `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+      : `${mins}:${secStr}`;
+    return { clk, clkSec };
+  }
   while (token.lastIndex < raw.length) {
     const part = token.exec(raw);
-    if (!part) throw new Error('PGN 注释、标签或着法格式无效');
+    if (!part) throw i18nError('PGN 注释、标签或着法格式无效', 'pgn_invalid_token');
     const [value, tag, tagValue] = part;
-    if (/^[\s{;%]/.test(value)) continue;
+    if (value[0] === '{') {
+      if (!variationDepth && canAttachClock && sanMoves.length > 0 && !moveClocks.has(sanMoves.length - 1)) {
+        const parsedClk = parseClockComment(value);
+        if (parsedClk) moveClocks.set(sanMoves.length - 1, parsedClk);
+      }
+      continue;
+    }
+    if (/^[\s;%]/.test(value)) continue;
     if (tag) {
       if (variationDepth) continue;
       if (movetextStarted) break;
@@ -69,7 +108,7 @@ function parsePgn(rawPgn) {
     }
     if (value === '(') { variationDepth++; continue; }
     if (value === ')') {
-      if (!variationDepth) throw new Error('PGN 变着括号不匹配');
+      if (!variationDepth) throw i18nError('PGN 变着括号不匹配', 'pgn_unmatched_parens');
       variationDepth--;
       continue;
     }
@@ -79,10 +118,15 @@ function parsePgn(rawPgn) {
       movetextResult = value;
       break;
     }
-    if (/^(?:\d+\.+|\$\d+|[!?]+)$/.test(value)) continue;
+    if (/^\d+\.+$/.test(value)) {
+      canAttachClock = false;
+      continue;
+    }
+    if (/^(?:\$\d+|[!?]+)$/.test(value)) continue;
     sanMoves.push(value);
+    canAttachClock = true;
   }
-  if (variationDepth) throw new Error('PGN 变着括号不匹配');
+  if (variationDepth) throw i18nError('PGN 变着括号不匹配', 'pgn_unmatched_parens');
 
   const aliases = loadAliases();
   const lowerAliases = Object.create(null);
@@ -105,10 +149,10 @@ function parsePgn(rawPgn) {
   }
 
   if (sanMoves.length === 0) {
-    throw new Error('未在 PGN 中解析到有效着法，请检查格式');
+    throw i18nError('未在 PGN 中解析到有效着法，请检查格式', 'pgn_no_moves');
   }
   if (sanMoves.length > MAX_PLIES) {
-    throw new Error(`着法过长（${sanMoves.length} 半回合），单局最多支持 ${MAX_PLIES} 半回合`);
+    throw i18nError(`着法过长（${sanMoves.length} 半回合），单局最多支持 ${MAX_PLIES} 半回合`, 'pgn_too_long', { count: sanMoves.length, max: MAX_PLIES });
   }
 
   let chess;
@@ -116,7 +160,7 @@ function parsePgn(rawPgn) {
     try {
       chess = new Chess(headers.FEN);
     } catch (e) {
-      throw new Error('PGN 中的起始 FEN 无效：' + headers.FEN);
+      throw i18nError('PGN 中的起始 FEN 无效：' + headers.FEN, 'pgn_invalid_fen', { fen: headers.FEN });
     }
   } else {
     chess = new Chess();
@@ -131,11 +175,12 @@ function parsePgn(rawPgn) {
     try {
       mv = chess.move(san);
     } catch (e) {
-      throw new Error(`无法解析着法 "${san}"（第 ${plies.length + 1} 半回合），请确认 PGN 完整且合法`);
+      throw i18nError(`无法解析着法 "${san}"（第 ${plies.length + 1} 半回合），请确认 PGN 完整且合法`, 'pgn_invalid_move', { san, ply: plies.length + 1 });
     }
     if (!mv) {
-      throw new Error(`非法着法 "${san}"（第 ${plies.length + 1} 半回合）`);
+      throw i18nError(`非法着法 "${san}"（第 ${plies.length + 1} 半回合）`, 'pgn_illegal_move', { san, ply: plies.length + 1 });
     }
+    const clkInfo = moveClocks.get(plies.length);
     plies.push({
       ply: plies.length + 1,
       moveNo,
@@ -149,6 +194,7 @@ function parsePgn(rawPgn) {
       flags: mv.flags,
       uci: mv.from + mv.to + (mv.promotion || ''),
       fen: chess.fen(),
+      ...(clkInfo ? { clk: clkInfo.clk, clkSec: clkInfo.clkSec } : {}),
       ...positionState(chess),
     });
     if (mv.color === 'b') moveNo++;
@@ -170,9 +216,10 @@ function parsePgn(rawPgn) {
 }
 
 async function analyzePgn(rawPgn, options = {}) {
-  const depth = ALLOWED_DEPTHS.has(Number(options.depth)) ? Number(options.depth) : 18;
+  const rawDepth = Number(options.depth);
+  const depth = Number.isInteger(rawDepth) && rawDepth > 0 ? rawDepth : STANDARD_DEPTH;
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : () => {};
-  const workersCount = Math.max(1, Number(options.workers || DEFAULT_WORKERS));
+  const workersCount = Math.max(1, Math.min(8, Math.floor(Number(options.workers) || DEFAULT_WORKERS)));
   const movetimeMs = movetimeForDepth(depth, options.movetimeMs);
   const posDeadlineMs = Math.max(60_000, movetimeMs * 3);
 
@@ -227,7 +274,30 @@ async function analyzePgn(rawPgn, options = {}) {
   try {
     if (jobs.length > 0) {
       const W = Math.min(workersCount, jobs.length);
-      let nextJob = 0;
+      // Partition into contiguous slices and pop in reverse order so each worker keeps TT/Hash locality.
+      const slices = Array.from({ length: W }, (_, idx) => ({
+        start: Math.floor((idx * jobs.length) / W),
+        end: Math.floor(((idx + 1) * jobs.length) / W),
+      }));
+      function takeNextJob(workerIdx) {
+        const own = slices[workerIdx];
+        if (own && own.start < own.end) {
+          return jobs[--own.end];
+        }
+        let victim = null;
+        let maxRemaining = 0;
+        for (const s of slices) {
+          const rem = s.end - s.start;
+          if (rem > maxRemaining) {
+            maxRemaining = rem;
+            victim = s;
+          }
+        }
+        if (victim && victim.start < victim.end) {
+          return jobs[victim.start++];
+        }
+        return null;
+      }
       let finishedJobs = 0;
       let settled = false;
 
@@ -237,7 +307,7 @@ async function analyzePgn(rawPgn, options = {}) {
           if (!settled) {
             settled = true;
             clearDeadlines();
-            reject(new Error('分析超时（超过 10 分钟）'));
+            reject(i18nError('分析超时（超过 10 分钟）', 'analyze_timeout'));
           }
         }, JOB_TIMEOUT_MS);
 
@@ -264,7 +334,7 @@ async function analyzePgn(rawPgn, options = {}) {
         }
         function setDeadline(worker, label, ms) {
           clearTimeout(deadlines.get(worker));
-          deadlines.set(worker, setTimeout(() => doneErr(new Error('Stockfish ' + label + ' 超时')), ms));
+          deadlines.set(worker, setTimeout(() => doneErr(i18nError('Stockfish ' + label + ' 超时', 'worker_timeout', { label })), ms));
         }
 
         for (let w = 0; w < W; w++) {
@@ -307,9 +377,10 @@ async function analyzePgn(rawPgn, options = {}) {
               }
             }
             if (m.ready) {
-              if (nextJob < jobs.length) {
+              const job = takeNextJob(w);
+              if (job) {
                 setDeadline(wrk, '局面分析', posDeadlineMs);
-                wrk.postMessage({ job: jobs[nextJob++] });
+                wrk.postMessage({ job });
               } else {
                 clearTimeout(deadlines.get(wrk));
                 deadlines.delete(wrk);
@@ -321,7 +392,7 @@ async function analyzePgn(rawPgn, options = {}) {
           wrk.on('error', (err) => doneErr(err));
           wrk.on('exit', (code) => {
             if (!settled && (code !== 0 || deadlines.has(wrk))) {
-              doneErr(new Error(`分析线程异常退出 (code ${code})`));
+              doneErr(i18nError(`分析线程异常退出 (code ${code})`, 'worker_exit', { code }));
             }
           });
         }
@@ -356,6 +427,7 @@ async function analyzePgn(rawPgn, options = {}) {
 module.exports = {
   parsePgn,
   analyzePgn,
+  STANDARD_DEPTH,
   ALLOWED_DEPTHS,
   MAX_PLIES,
 };

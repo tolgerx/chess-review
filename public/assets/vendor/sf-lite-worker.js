@@ -128,7 +128,7 @@
 
   function downloadWasmWithRetry(url) {
     return downloadWasmOnce(url).catch(function () {
-      postStatus('网络波动，正在重试下载引擎…');
+      postStatus('retry_download');
       return downloadWasmOnce(url);
     });
   }
@@ -145,19 +145,19 @@
       rawWasm = decodeURIComponent(parts[0] || '');
       rawJs = decodeURIComponent(parts[1] || '');
     } catch (e) {
-      postError('无效的引擎地址');
+      postError('invalid_url');
       return;
     }
 
     var wasmUrl = resolveSameOrigin(rawWasm);
     var sfJsUrl = resolveSameOrigin(rawJs);
     if (!wasmUrl || !sfJsUrl) {
-      postError('无效的引擎地址');
+      postError('invalid_url');
       return;
     }
 
     downloadWasmWithRetry(wasmUrl).then(function (wasmBuf) {
-      postStatus('正在编译 Stockfish 19 Lite…');
+      postStatus('compiling');
 
       var realFetch = self.fetch ? self.fetch.bind(self) : null;
       self.fetch = function (input, init) {

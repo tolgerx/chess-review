@@ -12,12 +12,16 @@ const {
   formatShanghaiMinute,
   isValidGameId,
 } = require('./game-utils');
+const { normalizeLang } = require('./i18n');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const ALIASES_PATH = path.join(REPO_ROOT, 'aliases.json');
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(REPO_ROOT, 'data'));
 const GAMES_DIR = path.join(DATA_DIR, 'games');
 const INDEX_PATH = path.join(DATA_DIR, 'index.json');
+const ANALYZE_LOG_PATH = path.join(DATA_DIR, 'analyze.log');
+const ANALYZE_LOG_BACKUP_PATH = path.join(DATA_DIR, 'analyze.log.1');
+const DEFAULT_ANALYZE_LOG_MAX_BYTES = 5 * 1024 * 1024;
 const TEMP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 function writeFileAtomic(filePath, content) {
@@ -76,6 +80,27 @@ function loadAliases() {
   }
 }
 
+const timeControlCache = new Map();
+
+function resolveEntryTimeControl(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  if (typeof entry.timeControl === 'string') return entry.timeControl.trim();
+  if (!isValidGameId(entry.id)) return '';
+  if (timeControlCache.has(entry.id)) return timeControlCache.get(entry.id);
+  let tc = '';
+  try {
+    const gamePath = path.join(GAMES_DIR, `${entry.id}.json`);
+    if (fs.existsSync(gamePath)) {
+      const data = JSON.parse(fs.readFileSync(gamePath, 'utf8'));
+      tc = data && data.meta && data.meta.TimeControl ? String(data.meta.TimeControl).trim() : '';
+    }
+  } catch (err) {
+    tc = '';
+  }
+  timeControlCache.set(entry.id, tc);
+  return tc;
+}
+
 function normalizeEntry(entry, aliases) {
   if (!entry || typeof entry !== 'object') return entry;
   const out = { ...entry };
@@ -83,6 +108,7 @@ function normalizeEntry(entry, aliases) {
   out.white = mapped.White || out.white;
   out.black = mapped.Black || out.black;
   if (mapped.Termination) out.termination = mapped.Termination;
+  out.timeControl = resolveEntryTimeControl(entry);
   if (!out.dateTime && out.playedAt) {
     const ts = formatShanghaiMinute(new Date(out.playedAt));
     if (ts) {
@@ -92,13 +118,34 @@ function normalizeEntry(entry, aliases) {
   } else if (!out.dateTime && out.date) {
     out.dateTime = out.date;
   }
+  if (out.createdAt) {
+    const up = formatShanghaiMinute(new Date(out.createdAt));
+    out.uploadedAt = up ? up.dateTime : '';
+  } else {
+    out.uploadedAt = '';
+  }
   return out;
+}
+
+function sortTimestampMs(entry) {
+  const raw = entry && (entry.createdAt || entry.playedAt || entry.dateTime || entry.date);
+  if (!raw) return 0;
+  const s = String(raw).trim();
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(s)) {
+    const t = Date.parse(s.replace(' ', 'T') + ':00+08:00');
+    return Number.isNaN(t) ? 0 : t;
+  }
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? 0 : t;
 }
 
 function sortGames(items) {
   return [...items].sort((a, b) => {
-    const ka = a.playedAt || a.dateTime || a.createdAt || a.date || '';
-    const kb = b.playedAt || b.dateTime || b.createdAt || b.date || '';
+    const ta = sortTimestampMs(a);
+    const tb = sortTimestampMs(b);
+    if (tb !== ta) return tb - ta;
+    const ka = a.createdAt || a.playedAt || a.dateTime || a.date || '';
+    const kb = b.createdAt || b.playedAt || b.dateTime || b.date || '';
     if (kb !== ka) return kb.localeCompare(ka);
     return String(b.id).localeCompare(String(a.id));
   });
@@ -206,6 +253,9 @@ function saveGame(data, options = {}) {
     const idx = items.findIndex((g) => g.id === options.replaceId);
     if (idx !== -1) {
       const existing = items[idx];
+      if ((existing.depth || 0) >= (summary.depth || 0)) {
+        return { ...normalizeEntry(existing, aliases), reused: true, upgraded: false };
+      }
       const upgradedEntry = {
         ...existing,
         archived: true,
@@ -227,6 +277,7 @@ function saveGame(data, options = {}) {
         whiteBlunders: summary.whiteBlunders,
         blackBlunders: summary.blackBlunders,
         eco: summary.eco || existing.eco,
+        timeControl: summary.timeControl || existing.timeControl || '',
         termination: summary.termination || existing.termination,
         site: summary.site || existing.site,
         event: summary.event || existing.event,
@@ -243,6 +294,7 @@ function saveGame(data, options = {}) {
         if (prevData !== null) writeFileAtomic(gamePath, prevData);
         throw err;
       }
+      timeControlCache.delete(existing.id);
       return { ...upgradedEntry, upgraded: true };
     }
   }
@@ -276,6 +328,7 @@ function saveGame(data, options = {}) {
     whiteBlunders: summary.whiteBlunders,
     blackBlunders: summary.blackBlunders,
     eco: summary.eco,
+    timeControl: summary.timeControl,
     termination: summary.termination,
     site: summary.site,
     event: summary.event,
@@ -322,9 +375,30 @@ function promoteTempGame(id, requestedCategory) {
       const tempDataPath = path.join(GAMES_DIR, `${id}.json`);
       if (fs.existsSync(tempDataPath)) {
         const tempData = JSON.parse(fs.readFileSync(tempDataPath, 'utf8'));
+        let inheritedCommentary = false;
+        const hasOwnCommentary = Boolean(tempData.commentary || (tempData.commentaryByLang && Object.keys(tempData.commentaryByLang).length));
+        if (!hasOwnCommentary) {
+          const existingDataPath = path.join(GAMES_DIR, `${existing.id}.json`);
+          if (fs.existsSync(existingDataPath)) {
+            try {
+              const existingData = JSON.parse(fs.readFileSync(existingDataPath, 'utf8'));
+              if (existingData && (existingData.commentary || (existingData.commentaryByLang && typeof existingData.commentaryByLang === 'object'))) {
+                if (existingData.commentary) tempData.commentary = existingData.commentary;
+                if (existingData.commentaryByLang && typeof existingData.commentaryByLang === 'object') {
+                  tempData.commentaryByLang = existingData.commentaryByLang;
+                }
+                inheritedCommentary = true;
+              }
+            } catch (err) {}
+          }
+        }
         const upgraded = saveGame(tempData, { archived: true, replaceId: existing.id });
+        if (upgraded && upgraded.upgraded) {
+          deleteGame(id);
+          return { game: upgraded, duplicate: true, upgraded: true, inheritedCommentary };
+        }
         deleteGame(id);
-        return { game: upgraded, duplicate: true, upgraded: true };
+        return { game: upgraded, duplicate: true, upgraded: false, inheritedCommentary: false };
       }
     }
   }
@@ -348,15 +422,20 @@ function updateGameCategory(id, requestedCategory) {
   return updated;
 }
 
-function saveGameCommentary(id, commentary) {
+function saveGameCommentary(id, commentary, lang = 'zh') {
   if (!isValidGameId(id)) return null;
+  const normalizedLang = normalizeLang(lang) || 'zh';
   const items = loadIndex();
   const meta = items.find((g) => g.id === id);
   if (!meta || isExpired(meta)) return null;
   const gamePath = path.join(GAMES_DIR, `${id}.json`);
   if (!fs.existsSync(gamePath)) return null;
   const data = JSON.parse(fs.readFileSync(gamePath, 'utf8'));
-  data.commentary = commentary;
+  const prevByLang = (data.commentaryByLang && typeof data.commentaryByLang === 'object' && !Array.isArray(data.commentaryByLang))
+    ? data.commentaryByLang
+    : {};
+  data.commentaryByLang = { ...prevByLang, [normalizedLang]: commentary };
+  if (normalizedLang === 'zh') data.commentary = commentary;
   writeFileAtomic(gamePath, JSON.stringify(data));
   return commentary;
 }
@@ -368,6 +447,7 @@ function deleteGame(id) {
   if (idx === -1) return false;
   items.splice(idx, 1);
   saveIndex(items);
+  timeControlCache.delete(id);
   unlinkFile(path.join(GAMES_DIR, `${id}.json`));
   return true;
 }
@@ -403,9 +483,33 @@ function countArchivedGames() {
   return loadIndex().filter((g) => g.archived === true).length;
 }
 
+function appendAnalyzeLog(line, { maxBytes = DEFAULT_ANALYZE_LOG_MAX_BYTES } = {}) {
+  const clean = String(line ?? '').replace(/[\r\n]+/g, ' ').trim();
+  if (!clean) return;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    let currentSize = 0;
+    try {
+      currentSize = fs.statSync(ANALYZE_LOG_PATH).size;
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    const lineBytes = Buffer.byteLength(clean, 'utf8') + 1;
+    if (currentSize > 0 && currentSize + lineBytes > maxBytes) {
+      unlinkFile(ANALYZE_LOG_BACKUP_PATH);
+      fs.renameSync(ANALYZE_LOG_PATH, ANALYZE_LOG_BACKUP_PATH);
+    }
+    fs.appendFileSync(ANALYZE_LOG_PATH, clean + '\n', 'utf8');
+  } catch (err) {
+    console.warn('[analyze-log] Failed to persist:', err.message);
+  }
+}
+
 module.exports = {
   DATA_DIR,
+  ANALYZE_LOG_PATH,
   initStore,
+  appendAnalyzeLog,
   listArchivedGames,
   countArchivedGames,
   findArchivedByFingerprint,

@@ -4,6 +4,7 @@ services:
     container_name: chess-review
     restart: unless-stopped
     init: true
+    stop_grace_period: 90s
     read_only: true
     tmpfs: ["/tmp:mode=1777,noexec,nosuid,nodev,size=64m"]
     security_opt:

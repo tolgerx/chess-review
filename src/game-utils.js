@@ -3,10 +3,10 @@
 const crypto = require('crypto');
 
 const CATEGORIES = [
-  { id: 'match', label: '实战对局', desc: '常规对战棋谱' },
-  { id: 'study', label: '重点研究', desc: '需要深入复盘的对局' },
-  { id: 'bot', label: '人机练习', desc: '与引擎或人机的练习局' },
-  { id: 'other', label: '其他对局', desc: '其他未分类对局' },
+  { id: 'match', label: '实战对局', desc: '常规对战棋谱', labelEn: 'Matches', descEn: 'Standard competitive games' },
+  { id: 'study', label: '重点研究', desc: '需要深入复盘的对局', labelEn: 'Studies', descEn: 'Games marked for deeper study' },
+  { id: 'bot', label: '人机练习', desc: '与引擎或人机的练习局', labelEn: 'Bot Practice', descEn: 'Practice games against engines or bots' },
+  { id: 'other', label: '其他对局', desc: '其他未分类对局', labelEn: 'Other', descEn: 'Other uncategorized games' },
 ];
 
 const VALID_CATEGORY_IDS = new Set(CATEGORIES.map((c) => c.id));
@@ -117,8 +117,8 @@ function displayResult(raw) {
 }
 
 function applyAliases(meta, aliases) {
-  if (!meta || typeof meta !== 'object') return meta;
-  const map = aliases && typeof aliases === 'object' ? aliases : {};
+  if (!meta || !aliases || typeof aliases !== 'object') return meta;
+  const map = aliases;
   const lowerAliases = {};
   for (const [k, v] of Object.entries(map)) {
     if (typeof v === 'string') lowerAliases[k.toLowerCase()] = v;
@@ -241,6 +241,7 @@ function computeGameSummary(data, fallbackDate) {
     whiteBlunders: wBlunders,
     blackBlunders: bBlunders,
     eco: meta.ECO ? String(meta.ECO).trim() : '',
+    timeControl: meta.TimeControl ? String(meta.TimeControl).trim() : '',
     termination: meta.Termination ? String(meta.Termination).trim() : '',
     site: meta.Site ? String(meta.Site).trim() : '',
     event: meta.Event ? String(meta.Event).trim() : '',
